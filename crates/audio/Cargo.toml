@@ -4,11 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[features]
-default = []
-opus-codec = ["dep:opus"]
-
 [dependencies]
 cpal.workspace = true
-opus = { workspace = true, optional = true }
+opus-rs.workspace = true
 thiserror.workspace = true

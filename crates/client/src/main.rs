@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs,
     net::SocketAddr,
     path::PathBuf,
@@ -17,7 +17,7 @@ use tokio::{
     io::{AsyncBufReadExt, BufReader},
     time::{interval, Duration},
 };
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use voicechat_audio::{default_host, AudioCapture, AudioPlayback, VoiceCodec, FRAME_DURATION_MS};
 use voicechat_protocol::{ClientControl, ServerControl, VoicePacket, PROTOCOL_VERSION};
 
@@ -68,6 +68,49 @@ struct AudioRuntime {
     _playback: AudioPlayback,
     captured: Arc<Mutex<VecDeque<Vec<i16>>>>,
     playback: Arc<Mutex<VecDeque<i16>>>,
+}
+
+struct JitterStream {
+    decoder: VoiceCodec,
+    packets: BTreeMap<u64, VoicePacket>,
+    next_sequence: Option<u64>,
+}
+
+impl JitterStream {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            decoder: VoiceCodec::new().map_err(|error| anyhow::anyhow!(error.to_string()))?,
+            packets: BTreeMap::new(),
+            next_sequence: None,
+        })
+    }
+
+    fn push(&mut self, packet: VoicePacket, output: &mut VecDeque<i16>) {
+        if let Some(next) = self.next_sequence {
+            if packet.sequence.saturating_sub(next) > 100 {
+                self.packets.clear();
+                self.next_sequence = Some(packet.sequence);
+            }
+        }
+        self.packets.entry(packet.sequence).or_insert(packet);
+        if self.next_sequence.is_none() && self.packets.len() >= 3 {
+            self.next_sequence = self.packets.keys().next().copied();
+        }
+
+        while self.packets.len() >= 3 {
+            let Some(sequence) = self.next_sequence else {
+                break;
+            };
+            let samples = match self.packets.remove(&sequence) {
+                Some(packet) => self.decoder.decode(&packet.payload),
+                None => self.decoder.decode_loss(),
+            };
+            if let Ok(samples) = samples {
+                output.extend(samples);
+            }
+            self.next_sequence = Some(sequence.wrapping_add(1));
+        }
+    }
 }
 
 #[tokio::main]
@@ -160,7 +203,7 @@ pub(crate) async fn run(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
     let receive_connection = connection.clone();
     let receive_stop = stop.clone();
     let receive_task = tokio::spawn(async move {
-        let mut decoders: HashMap<u32, VoiceCodec> = HashMap::new();
+        let mut streams: HashMap<u32, JitterStream> = HashMap::new();
         loop {
             let received = tokio::select! {
                 result = receive_connection.read_datagram() => result,
@@ -170,34 +213,29 @@ pub(crate) async fn run(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
                 Ok(data) => match VoicePacket::decode(&data) {
                     Ok(packet) => {
                         if let Some(queue) = &playback_queue {
-                            let decoder = match decoders.entry(packet.sender_id) {
+                            let stream = match streams.entry(packet.sender_id) {
                                 std::collections::hash_map::Entry::Occupied(entry) => {
                                     entry.into_mut()
                                 }
                                 std::collections::hash_map::Entry::Vacant(entry) => {
-                                    match VoiceCodec::new() {
-                                        Ok(codec) => entry.insert(codec),
+                                    match JitterStream::new() {
+                                        Ok(stream) => entry.insert(stream),
                                         Err(error) => {
-                                            warn!(%error, "failed to initialize decoder");
+                                            warn!(%error, "failed to initialize jitter stream");
                                             continue;
                                         }
                                     }
                                 }
                             };
-                            match decoder.decode(&packet.payload) {
-                                Ok(samples) => {
-                                    if let Ok(mut output) = queue.lock() {
-                                        output.extend(samples);
-                                        const MAX_BUFFER_SAMPLES: usize = 48_000 / 2;
-                                        while output.len() > MAX_BUFFER_SAMPLES {
-                                            output.pop_front();
-                                        }
-                                    }
+                            if let Ok(mut output) = queue.lock() {
+                                stream.push(packet.clone(), &mut output);
+                                const MAX_BUFFER_SAMPLES: usize = 48_000 / 2;
+                                while output.len() > MAX_BUFFER_SAMPLES {
+                                    output.pop_front();
                                 }
-                                Err(error) => warn!(%error, "failed to decode voice packet"),
                             }
                         }
-                        info!(
+                        debug!(
                             sender_id = packet.sender_id,
                             sequence = packet.sequence,
                             bytes = packet.payload.len(),

@@ -39,13 +39,7 @@ cargo build --workspace
 
 ## Opus
 
-Аудиомодуль содержит рабочий интерфейс Opus и тестовый однобайтный PCM fallback для окружений без CMake. Для релизной сборки с настоящим Opus установите CMake и соберите:
-
-```powershell
-cargo build --workspace --features voicechat-client/opus-codec
-```
-
-Без этой feature проект собирается без native libopus, но fallback не предназначен для финального качества речи.
+Аудиомодуль использует pure-Rust реализацию Opus и не требует CMake или установленной системной библиотеки libopus.
 
 ## Удалённые подключения
 
@@ -56,5 +50,5 @@ cargo build --workspace --features voicechat-client/opus-codec
 - `crates/protocol` — управляющие сообщения и бинарный формат голосовых пакетов.
 - `crates/server` — QUIC-сервер, авторизация, пользователи и ретрансляция.
 - `crates/client` — консольный клиент, сетевой слой, push-to-talk и аудиопотоки.
-- `crates/audio` — CPAL/WASAPI, Opus-интерфейс и локальный fallback.
+- `crates/audio` — CPAL/WASAPI и pure-Rust Opus-кодек.
 - `AGENT.md` — зафиксированный план и ограничения первой версии.

@@ -9,8 +9,7 @@ use cpal::{
 };
 use thiserror::Error;
 
-#[cfg(feature = "opus-codec")]
-use opus::{Application, Channels, Decoder, Encoder};
+use opus_rs::{Application, OpusDecoder, OpusEncoder};
 
 pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: usize = 1;
@@ -26,26 +25,22 @@ pub enum AudioError {
     UnsupportedSampleFormat,
     #[error("audio backend error: {0}")]
     Backend(String),
-    #[cfg(feature = "opus-codec")]
     #[error("Opus error: {0}")]
-    Opus(#[from] opus::Error),
+    Opus(String),
 }
 
-#[cfg(feature = "opus-codec")]
 pub struct VoiceCodec {
-    encoder: Encoder,
-    decoder: Decoder,
+    encoder: OpusEncoder,
+    decoder: OpusDecoder,
 }
 
-#[cfg(not(feature = "opus-codec"))]
-pub struct VoiceCodec;
-
-#[cfg(feature = "opus-codec")]
 impl VoiceCodec {
     pub fn new() -> Result<Self, AudioError> {
         Ok(Self {
-            encoder: Encoder::new(SAMPLE_RATE, Channels::Mono, Application::Voip)?,
-            decoder: Decoder::new(SAMPLE_RATE, Channels::Mono)?,
+            encoder: OpusEncoder::new(SAMPLE_RATE as i32, CHANNELS, Application::Voip)
+                .map_err(|error| AudioError::Opus(error.to_string()))?,
+            decoder: OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS)
+                .map_err(|error| AudioError::Opus(error.to_string()))?,
         })
     }
 
@@ -58,63 +53,28 @@ impl VoiceCodec {
             )));
         }
         let mut output = vec![0u8; MAX_OPUS_PACKET];
-        let size = self.encoder.encode(pcm, &mut output)?;
+        let size = self
+            .encoder
+            .encode_i16(pcm, FRAME_SAMPLES, &mut output)
+            .map_err(|error| AudioError::Opus(error.to_string()))?;
         output.truncate(size);
         Ok(output)
     }
 
     pub fn decode(&mut self, encoded: &[u8]) -> Result<Vec<i16>, AudioError> {
-        let mut output = vec![0i16; FRAME_SAMPLES];
-        let samples = self.decoder.decode(encoded, &mut output, false)?;
-        output.truncate(samples);
-        Ok(output)
-    }
-
-    pub fn decode_loss(&mut self) -> Result<Vec<i16>, AudioError> {
-        let mut output = vec![0i16; FRAME_SAMPLES];
-        let samples = self.decoder.decode(&[], &mut output, false)?;
-        output.truncate(samples);
-        Ok(output)
-    }
-}
-
-#[cfg(not(feature = "opus-codec"))]
-impl VoiceCodec {
-    /// Development fallback used when libopus/CMake is unavailable.
-    /// Enable `opus-codec` for production voice packets.
-    pub fn new() -> Result<Self, AudioError> {
-        Ok(Self)
-    }
-
-    pub fn encode(&mut self, pcm: &[i16]) -> Result<Vec<u8>, AudioError> {
-        if pcm.len() != FRAME_SAMPLES {
-            return Err(AudioError::Backend(format!(
-                "expected {} samples, got {}",
-                FRAME_SAMPLES,
-                pcm.len()
-            )));
-        }
-        // A one-byte signed PCM fallback keeps a development datagram below
-        // the usual QUIC path MTU. It is deliberately not used for release
-        // builds; enable `opus-codec` for voice quality and compression.
-        Ok(pcm
+        let mut output = vec![0.0f32; FRAME_SAMPLES];
+        let samples = self
+            .decoder
+            .decode(encoded, FRAME_SAMPLES, &mut output)
+            .map_err(|error| AudioError::Opus(error.to_string()))?;
+        Ok(output[..samples]
             .iter()
-            .map(|sample| ((*sample as i32 + 32_768) / 256) as u8)
-            .collect())
-    }
-
-    pub fn decode(&mut self, encoded: &[u8]) -> Result<Vec<i16>, AudioError> {
-        if encoded.len() != FRAME_SAMPLES {
-            return Err(AudioError::Backend("invalid PCM fallback frame".into()));
-        }
-        Ok(encoded
-            .iter()
-            .map(|sample| (*sample as i16 - 128) * 256)
+            .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0) as i16)
             .collect())
     }
 
     pub fn decode_loss(&mut self) -> Result<Vec<i16>, AudioError> {
-        Ok(vec![0; FRAME_SAMPLES])
+        self.decode(&[])
     }
 }
 
@@ -282,9 +242,15 @@ mod tests {
     #[test]
     fn opus_round_trip_has_a_frame() {
         let mut codec = VoiceCodec::new().unwrap();
-        let input = vec![0i16; FRAME_SAMPLES];
+        let input: Vec<i16> = (0..FRAME_SAMPLES)
+            .map(|index| {
+                let phase = index as f32 / SAMPLE_RATE as f32 * 440.0 * std::f32::consts::TAU;
+                (phase.sin() * 10_000.0) as i16
+            })
+            .collect();
         let encoded = codec.encode(&input).unwrap();
         assert!(!encoded.is_empty());
+        assert!(encoded.len() <= MAX_OPUS_PACKET);
         let decoded = codec.decode(&encoded).unwrap();
         assert_eq!(decoded.len(), FRAME_SAMPLES);
     }
