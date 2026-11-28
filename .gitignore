@@ -1,0 +1,4 @@
+/target/
+/server-data/
+/.test-server-data/
+*.log

@@ -1,0 +1,417 @@
+use std::{
+    collections::HashMap,
+    fs,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{bail, Context, Result};
+use argon2::{
+    password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    Argon2,
+};
+use bytes::Bytes;
+use clap::{Args, Parser, Subcommand};
+use quinn::{Endpoint, ServerConfig};
+use rand_core::OsRng;
+use rcgen::generate_simple_self_signed;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use serde::{Deserialize, Serialize};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    sync::Mutex,
+};
+use tracing::{info, warn};
+use voicechat_protocol::{ClientControl, ServerControl, VoicePacket, PROTOCOL_VERSION};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "voice-server",
+    version,
+    about = "Minimal local VoicChat server"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Create the server certificate and an empty users file.
+    Init(InitArgs),
+    /// Manage local user accounts.
+    User {
+        #[command(subcommand)]
+        command: UserCommand,
+    },
+    /// Start the QUIC voice relay.
+    Run(RunArgs),
+}
+
+#[derive(Debug, Args)]
+struct InitArgs {
+    #[arg(long, default_value = "server-data")]
+    data_dir: PathBuf,
+}
+
+#[derive(Debug, Subcommand)]
+enum UserCommand {
+    Add(UserAddArgs),
+    Remove(UserNameArgs),
+    List(UserListArgs),
+}
+
+#[derive(Debug, Args)]
+struct UserAddArgs {
+    username: String,
+    #[arg(long)]
+    password: Option<String>,
+    #[arg(long, default_value_t = false)]
+    admin: bool,
+    #[arg(long, default_value = "server-data/users.toml")]
+    users_file: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct UserNameArgs {
+    username: String,
+    #[arg(long, default_value = "server-data/users.toml")]
+    users_file: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct UserListArgs {
+    #[arg(long, default_value = "server-data/users.toml")]
+    users_file: PathBuf,
+}
+
+#[derive(Debug, Args)]
+struct RunArgs {
+    #[arg(long, default_value = "0.0.0.0:5000")]
+    bind: SocketAddr,
+    #[arg(long, default_value = "server-data/users.toml")]
+    users_file: PathBuf,
+    #[arg(long, default_value = "server-data")]
+    data_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UserRecord {
+    id: u32,
+    username: String,
+    password_hash: String,
+    #[serde(default)]
+    admin: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct UserFile {
+    #[serde(default)]
+    users: Vec<UserRecord>,
+}
+
+#[derive(Clone)]
+struct ClientHandle {
+    username: String,
+    connection: quinn::Connection,
+}
+
+type Clients = Arc<Mutex<HashMap<u32, ClientHandle>>>;
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
+        .init();
+
+    match Cli::parse().command {
+        Command::Init(args) => init_server(&args.data_dir),
+        Command::User { command } => manage_user(command),
+        Command::Run(args) => run_server(args).await,
+    }
+}
+
+fn init_server(data_dir: &Path) -> Result<()> {
+    fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
+    let cert = generate_simple_self_signed(vec!["localhost".to_string(), "voicechat".to_string()])
+        .context("generating self-signed certificate")?;
+    fs::write(data_dir.join("server-cert.der"), cert.cert.der().as_ref())
+        .context("writing server certificate")?;
+    fs::write(
+        data_dir.join("server-key.der"),
+        cert.key_pair.serialize_der(),
+    )
+    .context("writing server private key")?;
+
+    let users_file = data_dir.join("users.toml");
+    if !users_file.exists() {
+        write_users(&users_file, &UserFile::default())?;
+    }
+
+    println!("Сервер инициализирован в {}", data_dir.display());
+    println!("Добавьте пользователя командой: voice-server user add <имя>");
+    Ok(())
+}
+
+fn manage_user(command: UserCommand) -> Result<()> {
+    match command {
+        UserCommand::Add(args) => {
+            let mut file = read_users(&args.users_file)?;
+            if file.users.iter().any(|user| user.username == args.username) {
+                bail!("пользователь уже существует: {}", args.username);
+            }
+            let password = match args.password {
+                Some(password) if !password.is_empty() => password,
+                _ => rpassword::prompt_password("Пароль: ").context("reading password")?,
+            };
+            if password.is_empty() {
+                bail!("пароль не может быть пустым");
+            }
+            let password_hash = hash_password(&password)?;
+            let id = file.users.iter().map(|user| user.id).max().unwrap_or(0) + 1;
+            file.users.push(UserRecord {
+                id,
+                username: args.username.clone(),
+                password_hash,
+                admin: args.admin,
+            });
+            write_users(&args.users_file, &file)?;
+            println!("Пользователь добавлен: {}", args.username);
+        }
+        UserCommand::Remove(args) => {
+            let mut file = read_users(&args.users_file)?;
+            let old_len = file.users.len();
+            file.users.retain(|user| user.username != args.username);
+            if file.users.len() == old_len {
+                bail!("пользователь не найден: {}", args.username);
+            }
+            write_users(&args.users_file, &file)?;
+            println!("Пользователь удалён: {}", args.username);
+        }
+        UserCommand::List(args) => {
+            let file = read_users(&args.users_file)?;
+            for user in file.users {
+                println!(
+                    "{}\t{}{}",
+                    user.id,
+                    user.username,
+                    if user.admin { "\tadmin" } else { "" }
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_server(args: RunArgs) -> Result<()> {
+    let users = read_users(&args.users_file)
+        .with_context(|| format!("loading users from {}", args.users_file.display()))?;
+    if users.users.is_empty() {
+        bail!(
+            "нет пользователей; сначала выполните voice-server init и voice-server user add <имя>"
+        );
+    }
+
+    let cert = fs::read(args.data_dir.join("server-cert.der"))
+        .context("reading server-cert.der; run voice-server init first")?;
+    let key = fs::read(args.data_dir.join("server-key.der"))
+        .context("reading server-key.der; run voice-server init first")?;
+    let cert_chain = vec![CertificateDer::from(cert)];
+    let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
+    let server_config = ServerConfig::with_single_cert(cert_chain, private_key)
+        .context("creating QUIC server configuration")?;
+    let endpoint = Endpoint::server(server_config, args.bind).context("binding QUIC endpoint")?;
+    let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
+    info!(address = %args.bind, "voice server listening");
+
+    while let Some(connecting) = endpoint.accept().await {
+        let users = users.clone();
+        let clients = clients.clone();
+        tokio::spawn(async move {
+            if let Err(error) = handle_connection(connecting, users, clients).await {
+                warn!(%error, "connection closed with error");
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn handle_connection(
+    connecting: quinn::Incoming,
+    users: UserFile,
+    clients: Clients,
+) -> Result<()> {
+    let connection = connecting.await.context("accepting QUIC connection")?;
+    let (mut send, recv) = connection
+        .accept_bi()
+        .await
+        .context("accepting control stream")?;
+    let mut reader = BufReader::new(recv);
+    let mut line = String::new();
+    reader.read_line(&mut line).await.context("reading hello")?;
+    let hello: ClientControl = serde_json::from_str(line.trim()).context("decoding hello")?;
+    let (username, user_id) = match hello {
+        ClientControl::Hello {
+            protocol,
+            username,
+            password,
+        } => {
+            if protocol != PROTOCOL_VERSION {
+                send_control(
+                    &mut send,
+                    &ServerControl::Error {
+                        code: "protocol_mismatch".into(),
+                        message: format!("поддерживается протокол {}", PROTOCOL_VERSION),
+                    },
+                )
+                .await?;
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                return Ok(());
+            }
+            let user = match users.users.iter().find(|user| user.username == username) {
+                Some(user) => user,
+                None => {
+                    send_control(
+                        &mut send,
+                        &ServerControl::Error {
+                            code: "unauthorized".into(),
+                            message: "неверное имя пользователя или пароль".into(),
+                        },
+                    )
+                    .await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    return Ok(());
+                }
+            };
+            if !verify_password(&password, &user.password_hash)? {
+                send_control(
+                    &mut send,
+                    &ServerControl::Error {
+                        code: "unauthorized".into(),
+                        message: "неверное имя пользователя или пароль".into(),
+                    },
+                )
+                .await?;
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                return Ok(());
+            }
+            (user.username.clone(), user.id)
+        }
+        ClientControl::Ping => {
+            send_control(&mut send, &ServerControl::Pong).await?;
+            return Ok(());
+        }
+    };
+
+    {
+        let mut active = clients.lock().await;
+        if active.contains_key(&user_id) {
+            send_control(
+                &mut send,
+                &ServerControl::Error {
+                    code: "already_connected".into(),
+                    message: "пользователь уже подключён".into(),
+                },
+            )
+            .await?;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            return Ok(());
+        }
+        send_control(
+            &mut send,
+            &ServerControl::Welcome {
+                protocol: PROTOCOL_VERSION,
+                user_id,
+                username: username.clone(),
+            },
+        )
+        .await?;
+        active.insert(
+            user_id,
+            ClientHandle {
+                username: username.clone(),
+                connection: connection.clone(),
+            },
+        );
+    }
+
+    info!(user = %username, id = user_id, "user connected");
+    loop {
+        let data = match connection.read_datagram().await {
+            Ok(data) => data,
+            Err(error) => {
+                warn!(user = %username, %error, "voice datagram receive failed");
+                break;
+            }
+        };
+        match VoicePacket::decode(&data) {
+            Ok(packet) if packet.sender_id == user_id => {
+                broadcast(&clients, user_id, data.to_vec()).await;
+            }
+            Ok(_) => warn!(user = %username, "discarded packet with wrong sender id"),
+            Err(error) => warn!(user = %username, %error, "discarded malformed voice packet"),
+        }
+    }
+
+    clients.lock().await.remove(&user_id);
+    info!(user = %username, "user disconnected");
+    Ok(())
+}
+
+async fn send_control(send: &mut quinn::SendStream, message: &ServerControl) -> Result<()> {
+    send.write_all(&message.to_line()?)
+        .await
+        .context("writing control message")?;
+    send.finish().context("finishing control stream")?;
+    Ok(())
+}
+
+async fn broadcast(clients: &Clients, sender_id: u32, data: Vec<u8>) {
+    let recipients: Vec<(u32, String, quinn::Connection)> = clients
+        .lock()
+        .await
+        .iter()
+        .filter(|(id, _)| **id != sender_id)
+        .map(|(id, client)| (*id, client.username.clone(), client.connection.clone()))
+        .collect();
+    for (id, username, connection) in recipients {
+        if let Err(error) = connection.send_datagram(Bytes::from(data.clone())) {
+            warn!(recipient_id = id, recipient = %username, %error, "failed to relay voice packet");
+        }
+    }
+}
+
+fn read_users(path: &Path) -> Result<UserFile> {
+    if !path.exists() {
+        return Ok(UserFile::default());
+    }
+    let content =
+        fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))
+}
+
+fn write_users(path: &Path, users: &UserFile) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let content = toml::to_string_pretty(users).context("serializing users")?;
+    fs::write(path, content).with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
+fn hash_password(password: &str) -> Result<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map(|hash| hash.to_string())
+        .map_err(|error| anyhow::anyhow!("hashing password: {error:?}"))
+}
+
+fn verify_password(password: &str, hash: &str) -> Result<bool> {
+    let parsed = PasswordHash::new(hash)
+        .map_err(|error| anyhow::anyhow!("invalid password hash: {error:?}"))?;
+    Ok(Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok())
+}
