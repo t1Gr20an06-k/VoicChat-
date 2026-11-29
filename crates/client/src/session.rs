@@ -1,0 +1,43 @@
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+
+#[derive(Default)]
+pub struct Session {
+    pub stop: AtomicBool,
+    pub mute: AtomicBool,
+    pub ptt: AtomicBool,
+    pub view: Mutex<View>,
+}
+
+#[derive(Default)]
+pub struct View {
+    pub status: String,
+    pub participants: Vec<String>,
+    pub rtt_ms: u128,
+}
+
+impl Session {
+    pub fn status(&self, text: impl Into<String>) {
+        self.view.lock().unwrap().status = text.into();
+    }
+    pub async fn cancelled(&self) {
+        while !self.stop.load(Ordering::Relaxed) {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn cancellation_finishes_without_network_input() {
+        let session = Session::default();
+        session.stop.store(true, Ordering::Relaxed);
+        tokio::time::timeout(std::time::Duration::from_millis(200), session.cancelled())
+            .await
+            .unwrap();
+    }
+}

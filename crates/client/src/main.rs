@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     fs,
@@ -10,7 +10,6 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use cpal::traits::HostTrait;
 use quinn::{ClientConfig, Endpoint};
 use rustls::pki_types::CertificateDer;
 use tokio::{
@@ -23,6 +22,15 @@ use voicechat_protocol::{ClientControl, ServerControl, VoicePacket, PROTOCOL_VER
 
 #[cfg(windows)]
 mod gui;
+mod session;
+use session::Session;
+
+struct AbortTask(tokio::task::AbortHandle);
+impl Drop for AbortTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(name = "voice-client", version, about = "Minimal VoicChat client")]
@@ -37,6 +45,16 @@ struct Args {
     ca_cert: PathBuf,
     #[arg(long, default_value = "0.0.0.0:0")]
     bind: SocketAddr,
+    #[arg(
+        long,
+        help = "Имя микрофона; по умолчанию используется устройство Windows"
+    )]
+    input_device: Option<String>,
+    #[arg(
+        long,
+        help = "Имя устройства вывода; по умолчанию используется устройство Windows"
+    )]
+    output_device: Option<String>,
     #[arg(
         long,
         default_value_t = false,
@@ -87,6 +105,11 @@ impl JitterStream {
 
     fn push(&mut self, packet: VoicePacket, output: &mut VecDeque<i16>) {
         if let Some(next) = self.next_sequence {
+            // Late packets must never enter the buffer: three old packets
+            // would otherwise keep the PLC loop running indefinitely.
+            if packet.sequence < next {
+                return;
+            }
             if packet.sequence.saturating_sub(next) > 100 {
                 self.packets.clear();
                 self.next_sequence = Some(packet.sequence);
@@ -127,18 +150,32 @@ async fn main() -> Result<()> {
         #[cfg(not(windows))]
         anyhow::bail!("--gui поддерживается только в Windows");
     }
-    run(args, Arc::new(AtomicBool::new(false))).await
+    let session = Arc::new(Session::default());
+    session.mute.store(args.mute, Ordering::Relaxed);
+    session.ptt.store(args.push_to_talk, Ordering::Relaxed);
+    run(args, session).await
 }
 
-pub(crate) async fn run(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
+pub(crate) async fn run(args: Args, session: Arc<Session>) -> Result<()> {
+    tokio::select! {
+        result = run_inner(args, session.clone()) => result,
+        _ = session.cancelled() => Ok(()),
+    }
+}
+
+async fn run_inner(args: Args, session: Arc<Session>) -> Result<()> {
+    session.status("Подключение...");
     let certificate = fs::read(&args.ca_cert)
         .with_context(|| format!("reading CA certificate {}", args.ca_cert.display()))?;
     let mut roots = rustls::RootCertStore::empty();
     roots
         .add(CertificateDer::from(certificate))
         .context("adding server certificate")?;
-    let client_config = ClientConfig::with_root_certificates(Arc::new(roots))
+    let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots))
         .context("creating QUIC client configuration")?;
+    let mut transport = quinn::TransportConfig::default();
+    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    client_config.transport_config(Arc::new(transport));
 
     let mut endpoint = Endpoint::client(args.bind).context("binding local client endpoint")?;
     endpoint.set_default_client_config(client_config);
@@ -180,34 +217,50 @@ pub(crate) async fn run(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
         ServerControl::Error { code, message } => {
             anyhow::bail!("{}: {}", code, message);
         }
-        ServerControl::Pong => anyhow::bail!("сервер вернул неожиданный Pong"),
+        _ => anyhow::bail!("неожиданный ответ сервера"),
     };
 
     let audio = if args.no_audio {
         None
     } else {
-        match start_audio() {
-            Ok(audio) => {
-                println!("Микрофон и устройство вывода подключены.");
-                Some(audio)
-            }
-            Err(error) => {
-                warn!(%error, "audio is unavailable; continuing without audio");
-                None
-            }
-        }
+        let audio = start_audio(args.input_device.as_deref(), args.output_device.as_deref())?;
+        println!("Микрофон и устройство вывода подключены.");
+        Some(audio)
     };
+    session.status(if args.no_audio {
+        "Подключено (без аудио)"
+    } else {
+        "Подключено · Opus"
+    });
+    let roster_connection = connection.clone();
+    let roster_session = session.clone();
+    let roster_task =
+        tokio::spawn(async move {
+            while let Ok(mut stream) = roster_connection.accept_uni().await {
+                let data =
+                    match tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(16_384))
+                        .await
+                    {
+                        Ok(Ok(data)) => data,
+                        _ => break,
+                    };
+                if let Ok(ServerControl::Participants { names }) = serde_json::from_slice(&data) {
+                    roster_session.view.lock().unwrap().participants = names;
+                }
+            }
+        });
+    let _roster_guard = AbortTask(roster_task.abort_handle());
 
     println!("Голосовой сетевой слой активен. Для выхода нажмите Ctrl+C.");
     let playback_queue = audio.as_ref().map(|audio| audio.playback.clone());
     let receive_connection = connection.clone();
-    let receive_stop = stop.clone();
+    let receive_session = session.clone();
     let receive_task = tokio::spawn(async move {
         let mut streams: HashMap<u32, JitterStream> = HashMap::new();
         loop {
             let received = tokio::select! {
                 result = receive_connection.read_datagram() => result,
-                _ = tokio::time::sleep(Duration::from_millis(100)), if receive_stop.load(Ordering::Relaxed) => break,
+                _ = receive_session.cancelled() => break,
             };
             match received {
                 Ok(data) => match VoicePacket::decode(&data) {
@@ -251,13 +304,12 @@ pub(crate) async fn run(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
             }
         }
     });
+    let _receive_guard = AbortTask(receive_task.abort_handle());
 
     let send_task = audio.as_ref().map(|audio| {
         let capture_queue = audio.captured.clone();
         let send_connection = connection.clone();
-        let push_to_talk = args.push_to_talk;
-        let mute = args.mute;
-        let stop = stop.clone();
+        let session = session.clone();
         tokio::spawn(async move {
             let mut codec = match VoiceCodec::new() {
                 Ok(codec) => codec,
@@ -271,10 +323,11 @@ pub(crate) async fn run(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
             let mut tick = interval(Duration::from_millis(FRAME_DURATION_MS as u64 / 2));
             loop {
                 tick.tick().await;
-                if stop.load(Ordering::Relaxed) {
+                if session.stop.load(Ordering::Relaxed) {
                     break;
                 }
-                let speaking = !mute && (!push_to_talk || ptt_pressed());
+                let speaking = !session.mute.load(Ordering::Relaxed)
+                    && (!session.ptt.load(Ordering::Relaxed) || ptt_pressed());
                 let frame = capture_queue.lock().ok().and_then(|mut queue| {
                     if !speaking {
                         queue.clear();
@@ -312,17 +365,20 @@ pub(crate) async fn run(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
         })
     });
 
-    let stop_wait = stop.clone();
+    let _send_guard = send_task
+        .as_ref()
+        .map(|task| AbortTask(task.abort_handle()));
     tokio::select! {
         _ = tokio::signal::ctrl_c() => {},
-        _ = async move {
-            while !stop_wait.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+        _ = async {
+            loop {
+                session.view.lock().unwrap().rtt_ms = connection.rtt().as_millis();
+                tokio::time::sleep(Duration::from_secs(1)).await;
             }
         } => {},
-        _ = receive_task => {},
+        _ = receive_task => { anyhow::bail!("Соединение с сервером закрыто"); },
     }
-    stop.store(true, Ordering::Relaxed);
+    session.stop.store(true, Ordering::Relaxed);
     if let Some(task) = send_task {
         task.abort();
     }
@@ -330,11 +386,10 @@ pub(crate) async fn run(args: Args, stop: Arc<AtomicBool>) -> Result<()> {
     Ok(())
 }
 
-fn start_audio() -> Result<AudioRuntime> {
+fn start_audio(input_name: Option<&str>, output_name: Option<&str>) -> Result<AudioRuntime> {
     let host = default_host();
-    let input = host.default_input_device().context("микрофон не найден")?;
-    let output = host
-        .default_output_device()
+    let input = voicechat_audio::input_device(&host, input_name).context("микрофон не найден")?;
+    let output = voicechat_audio::output_device(&host, output_name)
         .context("устройство вывода не найдено")?;
     let captured = Arc::new(Mutex::new(VecDeque::new()));
     let playback = Arc::new(Mutex::new(VecDeque::new()));
@@ -359,4 +414,30 @@ fn ptt_pressed() -> bool {
 #[cfg(not(windows))]
 fn ptt_pressed() -> bool {
     true
+}
+
+#[cfg(test)]
+mod jitter_tests {
+    use super::*;
+    #[test]
+    fn late_packets_do_not_trigger_unbounded_concealment() {
+        let mut stream = JitterStream::new().unwrap();
+        stream.next_sequence = Some(20);
+        let mut output = VecDeque::new();
+        for sequence in [1, 2, 3] {
+            stream.push(
+                VoicePacket {
+                    sender_id: 1,
+                    sequence,
+                    timestamp: 0,
+                    flags: 0,
+                    payload: vec![],
+                },
+                &mut output,
+            );
+        }
+        assert!(stream.packets.is_empty());
+        assert!(output.is_empty());
+        assert_eq!(stream.next_sequence, Some(20));
+    }
 }

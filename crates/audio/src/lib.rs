@@ -89,11 +89,35 @@ pub fn input_devices(host: &Host) -> Result<Vec<String>, AudioError> {
     Ok(devices.filter_map(|device| device.name().ok()).collect())
 }
 
+pub fn input_device(host: &Host, requested_name: Option<&str>) -> Result<Device, AudioError> {
+    if let Some(requested_name) = requested_name {
+        let mut devices = host
+            .input_devices()
+            .map_err(|error| AudioError::Backend(error.to_string()))?;
+        return devices
+            .find(|device| device.name().ok().as_deref() == Some(requested_name))
+            .ok_or(AudioError::NoDevice);
+    }
+    host.default_input_device().ok_or(AudioError::NoDevice)
+}
+
 pub fn output_devices(host: &Host) -> Result<Vec<String>, AudioError> {
     let devices = host
         .output_devices()
         .map_err(|error| AudioError::Backend(error.to_string()))?;
     Ok(devices.filter_map(|device| device.name().ok()).collect())
+}
+
+pub fn output_device(host: &Host, requested_name: Option<&str>) -> Result<Device, AudioError> {
+    if let Some(requested_name) = requested_name {
+        let mut devices = host
+            .output_devices()
+            .map_err(|error| AudioError::Backend(error.to_string()))?;
+        return devices
+            .find(|device| device.name().ok().as_deref() == Some(requested_name))
+            .ok_or(AudioError::NoDevice);
+    }
+    host.default_output_device().ok_or(AudioError::NoDevice)
 }
 
 pub struct AudioCapture {

@@ -29,6 +29,9 @@ pub enum ServerControl {
         message: String,
     },
     Pong,
+    Participants {
+        names: Vec<String>,
+    },
 }
 
 impl ClientControl {
