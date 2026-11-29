@@ -1,0 +1,81 @@
+use crate::Args;
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Serialize, Deserialize)]
+struct Settings {
+    server: String,
+    username: Option<String>,
+    ca_cert: PathBuf,
+    input_device: Option<String>,
+    output_device: Option<String>,
+    mute: bool,
+    push_to_talk: bool,
+}
+fn path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("VoicChat").join("client.json"))
+}
+pub fn load(args: &mut Args) {
+    let Some(path) = path() else {
+        return;
+    };
+    let Ok(data) = std::fs::read(path) else {
+        return;
+    };
+    let Ok(s) = serde_json::from_slice::<Settings>(&data) else {
+        return;
+    };
+    if let Ok(server) = s.server.parse() {
+        args.server = server;
+    }
+    args.username = s.username;
+    args.ca_cert = s.ca_cert;
+    args.input_device = s.input_device;
+    args.output_device = s.output_device;
+    args.mute = s.mute;
+    args.push_to_talk = s.push_to_talk;
+}
+pub fn save(args: &Args) -> Result<()> {
+    let path = path().context("LOCALAPPDATA unavailable")?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(path, serialize(args)?)?;
+    Ok(())
+}
+fn serialize(args: &Args) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec_pretty(&Settings {
+        server: args.server.to_string(),
+        username: args.username.clone(),
+        ca_cert: args.ca_cert.clone(),
+        input_device: args.input_device.clone(),
+        output_device: args.output_device.clone(),
+        mute: args.mute,
+        push_to_talk: args.push_to_talk,
+    })?)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    #[test]
+    fn saved_settings_never_contain_password() {
+        let args = Args::parse_from([
+            "client",
+            "--username",
+            "alice",
+            "--password",
+            "secret-never-save",
+        ]);
+        let bytes = serialize(&args).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(!text.contains("secret-never-save"));
+        assert!(!text.contains("password"));
+        assert_eq!(
+            serde_json::from_str::<Settings>(&text)
+                .unwrap()
+                .username
+                .as_deref(),
+            Some("alice")
+        );
+    }
+}

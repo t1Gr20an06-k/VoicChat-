@@ -1,3 +1,4 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use std::{
     collections::HashMap,
     fs,
@@ -18,12 +19,12 @@ use rand_core::OsRng;
 use rcgen::generate_simple_self_signed;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    sync::Mutex,
-};
+use tokio::sync::Mutex;
 use tracing::{info, warn};
 use voicechat_protocol::{ClientControl, ServerControl, VoicePacket, PROTOCOL_VERSION};
+
+#[cfg(windows)]
+mod gui;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -38,6 +39,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Open the native server window.
+    Gui,
     /// Create the server certificate and an empty users file.
     Init(InitArgs),
     /// Manage local user accounts.
@@ -119,30 +122,59 @@ struct ClientHandle {
 
 type Clients = Arc<Mutex<HashMap<u32, ClientHandle>>>;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::args_os().len() > 1 {
+        unsafe {
+            windows_sys::Win32::System::Console::AttachConsole(
+                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
+            );
+        }
+    }
     tracing_subscriber::fmt()
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
         .init();
 
+    #[cfg(windows)]
+    if std::env::args_os().len() == 1 {
+        return gui::run();
+    }
     match Cli::parse().command {
+        Command::Gui => {
+            #[cfg(windows)]
+            {
+                gui::run()
+            }
+            #[cfg(not(windows))]
+            {
+                bail!("GUI requires Windows")
+            }
+        }
         Command::Init(args) => init_server(&args.data_dir),
         Command::User { command } => manage_user(command),
-        Command::Run(args) => run_server(args).await,
+        Command::Run(args) => tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?
+            .block_on(run_server(args, None)),
     }
 }
 
 fn init_server(data_dir: &Path) -> Result<()> {
     fs::create_dir_all(data_dir).with_context(|| format!("creating {}", data_dir.display()))?;
-    let cert = generate_simple_self_signed(vec!["localhost".to_string(), "voicechat".to_string()])
-        .context("generating self-signed certificate")?;
-    fs::write(data_dir.join("server-cert.der"), cert.cert.der().as_ref())
-        .context("writing server certificate")?;
-    fs::write(
-        data_dir.join("server-key.der"),
-        cert.key_pair.serialize_der(),
-    )
-    .context("writing server private key")?;
+    let cert_path = data_dir.join("server-cert.der");
+    let key_path = data_dir.join("server-key.der");
+    anyhow::ensure!(
+        cert_path.exists() == key_path.exists(),
+        "Incomplete certificate/key pair; restore the missing file from backup"
+    );
+    if !cert_path.exists() {
+        let cert = generate_simple_self_signed(vec!["localhost".into(), "voicechat".into()])
+            .context("generating self-signed certificate")?;
+        fs::write(&key_path, cert.key_pair.serialize_der())
+            .context("writing server private key")?;
+        fs::write(&cert_path, cert.cert.der().as_ref()).context("writing server certificate")?;
+    }
 
     let users_file = data_dir.join("users.toml");
     if !users_file.exists() {
@@ -157,6 +189,10 @@ fn init_server(data_dir: &Path) -> Result<()> {
 fn manage_user(command: UserCommand) -> Result<()> {
     match command {
         UserCommand::Add(args) => {
+            anyhow::ensure!(
+                !args.username.trim().is_empty() && args.username.len() <= 128,
+                "Введите имя пользователя длиной до 128 байт"
+            );
             let mut file = read_users(&args.users_file)?;
             if file.users.iter().any(|user| user.username == args.username) {
                 bail!("пользователь уже существует: {}", args.username);
@@ -204,13 +240,11 @@ fn manage_user(command: UserCommand) -> Result<()> {
     Ok(())
 }
 
-async fn run_server(args: RunArgs) -> Result<()> {
+async fn run_server(args: RunArgs, status: Option<Arc<std::sync::Mutex<String>>>) -> Result<()> {
     let users = read_users(&args.users_file)
         .with_context(|| format!("loading users from {}", args.users_file.display()))?;
     if users.users.is_empty() {
-        bail!(
-            "нет пользователей; сначала выполните voice-server init и voice-server user add <имя>"
-        );
+        bail!("Нет пользователей. Добавьте хотя бы одного пользователя перед запуском сервера.");
     }
 
     let cert = fs::read(args.data_dir.join("server-cert.der"))
@@ -222,6 +256,12 @@ async fn run_server(args: RunArgs) -> Result<()> {
     let server_config = ServerConfig::with_single_cert(cert_chain, private_key)
         .context("creating QUIC server configuration")?;
     let endpoint = Endpoint::server(server_config, args.bind).context("binding QUIC endpoint")?;
+    if let Some(status) = status {
+        *status.lock().unwrap() = format!(
+            "Сервер запущен: {} (UDP). Оставьте это окно открытым.",
+            endpoint.local_addr()?
+        );
+    }
     let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
     info!(address = %args.bind, "voice server listening");
 
@@ -242,15 +282,15 @@ async fn handle_connection(
     users: UserFile,
     clients: Clients,
 ) -> Result<()> {
-    let connection = connecting.await.context("accepting QUIC connection")?;
-    let (mut send, recv) = connection
-        .accept_bi()
-        .await
+    let timeout = std::time::Duration::from_secs(10);
+    let connection = tokio::time::timeout(timeout, connecting)
+        .await?
+        .context("accepting QUIC connection")?;
+    let (mut send, mut recv) = tokio::time::timeout(timeout, connection.accept_bi())
+        .await?
         .context("accepting control stream")?;
-    let mut reader = BufReader::new(recv);
-    let mut line = String::new();
-    reader.read_line(&mut line).await.context("reading hello")?;
-    let hello: ClientControl = serde_json::from_str(line.trim()).context("decoding hello")?;
+    let data = tokio::time::timeout(timeout, recv.read_to_end(4096)).await??;
+    let hello: ClientControl = serde_json::from_slice(&data).context("decoding hello")?;
     let (username, user_id) = match hello {
         ClientControl::Hello {
             protocol,
@@ -284,7 +324,8 @@ async fn handle_connection(
                     return Ok(());
                 }
             };
-            if !verify_password(&password, &user.password_hash)? {
+            let hash = user.password_hash.clone();
+            if !tokio::task::spawn_blocking(move || verify_password(&password, &hash)).await?? {
                 send_control(
                     &mut send,
                     &ServerControl::Error {
@@ -306,6 +347,18 @@ async fn handle_connection(
 
     {
         let mut active = clients.lock().await;
+        if active.len() >= 10 {
+            send_control(
+                &mut send,
+                &ServerControl::Error {
+                    code: "room_full".into(),
+                    message: "В комнате уже 10 участников".into(),
+                },
+            )
+            .await?;
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            return Ok(());
+        }
         if active.contains_key(&user_id) {
             send_control(
                 &mut send,
@@ -344,16 +397,21 @@ async fn handle_connection(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tick.tick().await;
-            let mut names: Vec<_> = roster_clients
+            let mut users: Vec<_> = roster_clients
                 .lock()
                 .await
-                .values()
-                .map(|client| client.username.clone())
+                .iter()
+                .map(|(id, client)| voicechat_protocol::Participant {
+                    id: *id,
+                    username: client.username.clone(),
+                    session_id: client.connection.stable_id() as u64,
+                })
                 .collect();
-            names.sort();
+            users.sort_by(|a, b| a.username.cmp(&b.username));
+            let names = users.iter().map(|p| p.username.clone()).collect();
             let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 let mut stream = roster_connection.open_uni().await?;
-                send_control(&mut stream, &ServerControl::Participants { names }).await
+                send_control(&mut stream, &ServerControl::Participants { names, users }).await
             })
             .await;
             if !matches!(result, Ok(Ok(()))) {
@@ -445,8 +503,8 @@ fn verify_password(password: &str, hash: &str) -> Result<bool> {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn roster_includes_silent_users_and_removes_disconnected_users() -> Result<()> {
-        tokio::time::timeout(std::time::Duration::from_secs(12), async {
+    async fn three_clients_relay_two_speakers_and_update_roster() -> Result<()> {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
             let cert = generate_simple_self_signed(vec!["voicechat".into()])?;
             let config = ServerConfig::with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -464,6 +522,12 @@ mod tests {
                     UserRecord {
                         id: 2,
                         username: "bob".into(),
+                        password_hash: hash_password("test")?,
+                        admin: false,
+                    },
+                    UserRecord {
+                        id: 3,
+                        username: "charlie".into(),
                         password_hash: hash_password("test")?,
                         admin: false,
                     },
@@ -485,7 +549,7 @@ mod tests {
                 Arc::new(roots),
             )?);
             let mut connections = Vec::new();
-            for name in ["alice", "bob"] {
+            for name in ["alice", "bob", "charlie"] {
                 let conn = endpoint.connect(server.local_addr()?, "voicechat")?.await?;
                 let (mut send, mut recv) = conn.open_bi().await?;
                 send.write_all(
@@ -507,16 +571,47 @@ mod tests {
                     let mut stream = conn.accept_uni().await?;
                     let msg: ServerControl =
                         serde_json::from_slice(&stream.read_to_end(16384).await?)?;
-                    if let ServerControl::Participants { names } = msg {
+                    if let ServerControl::Participants { names, users } = msg {
+                        assert_eq!(
+                            names,
+                            users.iter().map(|p| p.username.clone()).collect::<Vec<_>>()
+                        );
+                        assert!(users.iter().all(|p| p.id > 0));
                         if names == expected {
                             return Ok(());
                         }
                     }
                 }
             }
-            wait_roster(&connections[0], vec!["alice".into(), "bob".into()]).await?;
+            wait_roster(
+                &connections[0],
+                vec!["alice".into(), "bob".into(), "charlie".into()],
+            )
+            .await?;
+            for (index, conn) in connections[..2].iter().enumerate() {
+                conn.send_datagram(
+                    VoicePacket {
+                        sender_id: index as u32 + 1,
+                        sequence: 7,
+                        timestamp: 140,
+                        flags: 1,
+                        payload: vec![1, 2, 3],
+                    }
+                    .encode()?
+                    .into(),
+                )?;
+            }
+            let mut heard = Vec::new();
+            for _ in 0..2 {
+                let packet = VoicePacket::decode(&connections[2].read_datagram().await?)?;
+                assert_eq!(packet.payload, vec![1, 2, 3]);
+                assert_eq!(packet.sequence, 7);
+                heard.push(packet.sender_id);
+            }
+            heard.sort();
+            assert_eq!(heard, vec![1, 2]);
             connections[1].close(0u32.into(), b"test");
-            wait_roster(&connections[0], vec!["alice".into()]).await?;
+            wait_roster(&connections[0], vec!["alice".into(), "charlie".into()]).await?;
             endpoint.close(0u32.into(), b"test complete");
             server.close(0u32.into(), b"test complete");
             accept.abort();

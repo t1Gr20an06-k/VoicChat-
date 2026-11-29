@@ -1,9 +1,16 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const VOICE_MAGIC: [u8; 2] = *b"VC";
 pub const VOICE_HEADER_LEN: usize = 2 + 1 + 4 + 8 + 8 + 1 + 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Participant {
+    pub id: u32,
+    pub username: String,
+    pub session_id: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -31,6 +38,7 @@ pub enum ServerControl {
     Pong,
     Participants {
         names: Vec<String>,
+        users: Vec<Participant>,
     },
 }
 

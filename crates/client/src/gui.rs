@@ -17,6 +17,9 @@ use windows_sys::Win32::{
 const CONNECT: usize = 1;
 const MUTE: usize = 2;
 const PTT: usize = 3;
+const PEOPLE: usize = 4;
+const VOLUME: usize = 5;
+const BROWSE: usize = 6;
 
 struct State {
     fields: Vec<HWND>,
@@ -25,6 +28,8 @@ struct State {
     ptt: HWND,
     status: HWND,
     people: HWND,
+    volume: HWND,
+    displayed: Vec<voicechat_protocol::Participant>,
     inputs: Vec<String>,
     outputs: Vec<String>,
     session: Arc<Session>,
@@ -32,6 +37,20 @@ struct State {
     no_audio: bool,
 }
 pub fn run(args: Args) -> Result<()> {
+    let result = run_inner(args);
+    if let Err(error) = &result {
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide(&format!("{error:#}")).as_ptr(),
+                wide("VoicChat").as_ptr(),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+    result
+}
+fn run_inner(args: Args) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(null());
         let class_name = wide("VoicChatWindow");
@@ -55,7 +74,7 @@ pub fn run(args: Args) -> Result<()> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             620,
-            600,
+            650,
             null_mut(),
             null_mut(),
             instance,
@@ -132,8 +151,8 @@ unsafe fn control(
 }
 unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
     let host = voicechat_audio::default_host();
-    let inputs = voicechat_audio::input_devices(&host)?;
-    let outputs = voicechat_audio::output_devices(&host)?;
+    let inputs = voicechat_audio::input_devices(&host).unwrap_or_default();
+    let outputs = voicechat_audio::output_devices(&host).unwrap_or_default();
     let mut fields = Vec::new();
     for (index, (label, value)) in [
         ("Сервер IP:порт", args.server.to_string()),
@@ -157,10 +176,18 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
                 | WS_TABSTOP
                 | ES_AUTOHSCROLL as u32
                 | if index == 2 { ES_PASSWORD as u32 } else { 0 },
-            (150, y, 430, 26),
+            (150, y, if index == 3 { 330 } else { 430 }, 26),
             0,
         )?);
     }
+    control(
+        hwnd,
+        "BUTTON",
+        "Обзор...",
+        WS_TABSTOP,
+        (486, 126, 94, 26),
+        BROWSE,
+    )?;
     for (index, (label, values, requested)) in [
         ("Микрофон", &inputs, args.input_device.as_ref()),
         ("Вывод звука", &outputs, args.output_device.as_ref()),
@@ -222,18 +249,42 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
     control(hwnd, "STATIC", "Участники", 0, (16, 326, 150, 24), 0)?;
     let people = control(
         hwnd,
-        "EDIT",
+        "LISTBOX",
         "",
-        WS_BORDER | ES_READONLY as u32 | ES_MULTILINE as u32 | WS_VSCROLL,
+        WS_BORDER | WS_TABSTOP | LBS_NOTIFY as u32 | WS_VSCROLL,
         (16, 350, 564, 100),
+        PEOPLE,
+    )?;
+    control(
+        hwnd,
+        "STATIC",
+        "Громкость выбранного, %",
         0,
+        (16, 464, 210, 24),
+        0,
+    )?;
+    let volume = control(
+        hwnd,
+        "EDIT",
+        "100",
+        WS_BORDER | WS_TABSTOP | ES_NUMBER as u32,
+        (230, 460, 65, 26),
+        0,
+    )?;
+    control(
+        hwnd,
+        "BUTTON",
+        "Применить (0–200)",
+        WS_TABSTOP,
+        (310, 460, 190, 28),
+        VOLUME,
     )?;
     let status = control(
         hwnd,
         "EDIT",
         "Готово",
         WS_BORDER | ES_READONLY as u32 | ES_MULTILINE as u32 | WS_VSCROLL,
-        (16, 462, 564, 82),
+        (16, 500, 564, 92),
         0,
     )?;
     Ok(State {
@@ -243,6 +294,8 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
         ptt,
         status,
         people,
+        volume,
+        displayed: Vec::new(),
         inputs,
         outputs,
         session: Arc::new(Session::default()),
@@ -285,6 +338,9 @@ unsafe fn connect(state: &mut State) -> Result<()> {
         !args.username.as_ref().unwrap().is_empty() && !args.password.as_ref().unwrap().is_empty(),
         "Введите пользователя и пароль"
     );
+    if !cfg!(test) {
+        crate::settings::save(&args).context("Cannot save client settings")?;
+    }
     let session = Arc::new(Session::default());
     session.mute.store(args.mute, Ordering::Relaxed);
     session.ptt.store(args.push_to_talk, Ordering::Relaxed);
@@ -336,7 +392,33 @@ unsafe fn refresh(state: &mut State) {
         };
         set_text(state.status, &status);
     }
-    set_text(state.people, &view.participants.join("\r\n"));
+    if state.displayed != view.participants {
+        let index = SendMessageW(state.people, LB_GETCURSEL, 0, 0);
+        let previous = state.displayed.get(index as usize).map(|p| p.id);
+        SendMessageW(state.people, LB_RESETCONTENT, 0, 0);
+        for person in &view.participants {
+            SendMessageW(
+                state.people,
+                LB_ADDSTRING,
+                0,
+                wide(&person.username).as_ptr() as isize,
+            );
+        }
+        state.displayed = view.participants.clone();
+        let selected = state
+            .displayed
+            .iter()
+            .position(|p| Some(p.id) == previous)
+            .unwrap_or(0);
+        SendMessageW(state.people, LB_SETCURSEL, selected, 0);
+        let gain = state
+            .displayed
+            .get(selected)
+            .and_then(|p| view.volumes.get(&p.id))
+            .copied()
+            .unwrap_or(1.0);
+        set_text(state.volume, &format!("{:.0}", gain * 100.0));
+    }
 }
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
@@ -354,6 +436,23 @@ unsafe extern "system" fn window_proc(
     }
     if !ptr.is_null() {
         match message {
+            WM_COMMAND if wparam & 0xffff == PEOPLE && wparam >> 16 == LBN_SELCHANGE as usize => {
+                let state = &mut *ptr;
+                let index = SendMessageW(state.people, LB_GETCURSEL, 0, 0);
+                if let Some(person) = state.displayed.get(index as usize) {
+                    let gain = state
+                        .session
+                        .view
+                        .lock()
+                        .unwrap()
+                        .volumes
+                        .get(&person.id)
+                        .copied()
+                        .unwrap_or(1.0);
+                    set_text(state.volume, &format!("{:.0}", gain * 100.0));
+                }
+                return 0;
+            }
             WM_TIMER => {
                 refresh(&mut *ptr);
                 return 0;
@@ -361,6 +460,46 @@ unsafe extern "system" fn window_proc(
             WM_COMMAND if wparam >> 16 == BN_CLICKED as usize => {
                 let state = &mut *ptr;
                 match wparam & 0xffff {
+                    BROWSE if state.worker.is_none() => {
+                        use windows_sys::Win32::UI::Controls::Dialogs::*;
+                        let mut path = vec![0u16; 32768];
+                        let filter = wide("Сертификат сервера (*.der)\0*.der\0\0");
+                        let mut dialog: OPENFILENAMEW = zeroed();
+                        dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+                        dialog.hwndOwner = hwnd;
+                        dialog.lpstrFilter = filter.as_ptr();
+                        dialog.lpstrFile = path.as_mut_ptr();
+                        dialog.nMaxFile = path.len() as u32;
+                        dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+                        if GetOpenFileNameW(&mut dialog) != 0 {
+                            let len = path.iter().position(|&c| c == 0).unwrap_or(path.len());
+                            set_text(state.fields[3], &String::from_utf16_lossy(&path[..len]));
+                        }
+                    }
+                    VOLUME => {
+                        let index = SendMessageW(state.people, LB_GETCURSEL, 0, 0);
+                        if let Some(person) = state.displayed.get(index as usize) {
+                            match read_text(state.volume).parse::<u32>() {
+                                Ok(value) if value <= 200 => {
+                                    state
+                                        .session
+                                        .view
+                                        .lock()
+                                        .unwrap()
+                                        .volumes
+                                        .insert(person.id, value as f32 / 100.0);
+                                }
+                                _ => {
+                                    MessageBoxW(
+                                        hwnd,
+                                        wide("Введите громкость от 0 до 200 процентов").as_ptr(),
+                                        wide("VoicChat").as_ptr(),
+                                        MB_OK | MB_ICONINFORMATION,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     CONNECT => {
                         if let Err(error) = connect(state) {
                             state.session.status(format!("Ошибка: {error:#}"));
@@ -463,6 +602,19 @@ mod tests {
             SendMessageW((*ptr).ptt, BM_SETCHECK, 1, 0);
             SendMessageW(hwnd, WM_COMMAND, PTT, 0);
             assert!((&(*ptr).session).ptt.load(Ordering::Relaxed));
+            (&(*ptr).session).view.lock().unwrap().participants =
+                vec![voicechat_protocol::Participant {
+                    id: 42,
+                    username: "alice".into(),
+                    session_id: 1,
+                }];
+            refresh(&mut *ptr);
+            set_text((*ptr).volume, "35");
+            SendMessageW(hwnd, WM_COMMAND, VOLUME, 0);
+            assert_eq!(
+                (&(*ptr).session).view.lock().unwrap().volumes.get(&42),
+                Some(&0.35)
+            );
             for _ in 0..2 {
                 connect(&mut *ptr).unwrap();
                 assert!(read_text((*ptr).button).contains("Отключиться"));

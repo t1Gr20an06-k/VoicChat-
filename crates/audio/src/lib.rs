@@ -31,6 +31,10 @@ pub enum AudioError {
 
 pub struct VoiceCodec {
     encoder: OpusEncoder,
+    decoder: VoiceDecoder,
+}
+
+pub struct VoiceDecoder {
     decoder: OpusDecoder,
 }
 
@@ -39,8 +43,7 @@ impl VoiceCodec {
         Ok(Self {
             encoder: OpusEncoder::new(SAMPLE_RATE as i32, CHANNELS, Application::Voip)
                 .map_err(|error| AudioError::Opus(error.to_string()))?,
-            decoder: OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS)
-                .map_err(|error| AudioError::Opus(error.to_string()))?,
+            decoder: VoiceDecoder::new()?,
         })
     }
 
@@ -59,6 +62,23 @@ impl VoiceCodec {
             .map_err(|error| AudioError::Opus(error.to_string()))?;
         output.truncate(size);
         Ok(output)
+    }
+
+    pub fn decode(&mut self, encoded: &[u8]) -> Result<Vec<i16>, AudioError> {
+        self.decoder.decode(encoded)
+    }
+
+    pub fn decode_loss(&mut self) -> Result<Vec<i16>, AudioError> {
+        self.decoder.decode_loss()
+    }
+}
+
+impl VoiceDecoder {
+    pub fn new() -> Result<Self, AudioError> {
+        Ok(Self {
+            decoder: OpusDecoder::new(SAMPLE_RATE as i32, CHANNELS)
+                .map_err(|error| AudioError::Opus(error.to_string()))?,
+        })
     }
 
     pub fn decode(&mut self, encoded: &[u8]) -> Result<Vec<i16>, AudioError> {
@@ -210,6 +230,9 @@ where
                     pending.push(mixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
                     if pending.len() == FRAME_SAMPLES {
                         if let Ok(mut queue) = frames.lock() {
+                            if queue.len() >= 5 {
+                                queue.pop_front();
+                            }
                             queue.push_back(std::mem::take(&mut pending));
                         }
                         pending = Vec::with_capacity(FRAME_SAMPLES);

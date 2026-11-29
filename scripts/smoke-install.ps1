@@ -1,0 +1,71 @@
+# Run after build-release.ps1. Installs into target/, checks the actual GUI EXEs,
+# then uninstalls that test copy. Never reuses an existing VoicChat installation.
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path "$PSScriptRoot\..").Path
+$registryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{F1D39875-2203-4D21-9D10-1D6AD90733EA}_is1'
+if (Test-Path -LiteralPath $registryKey) { throw 'VoicChat is already installed; use a clean Windows test account.' }
+$destination = Join-Path $root 'target\install-smoke'
+if (Test-Path -LiteralPath $destination) { throw 'Test destination already exists; choose a clean workspace.' }
+$installer = Join-Path $root 'target\dist\VoicChat-Setup-0.2.0-windows-x64.exe'
+$install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',"/DIR=$destination" -WindowStyle Hidden -PassThru -Wait
+if ($install.ExitCode -ne 0) { throw "Install failed: $($install.ExitCode)" }
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+public static class VoiceSmoke {
+    public delegate bool EnumProc(IntPtr hwnd, IntPtr lparam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc callback, IntPtr value);
+    [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr value);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint process);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int size);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    public static IntPtr Find(uint process) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hwnd, value) => {
+            uint id; GetWindowThreadProcessId(hwnd, out id);
+            var name = new StringBuilder(256); GetClassName(hwnd,name,256);
+            if (id == process && (name.ToString() == "VoicChatWindow" || name.ToString() == "VoicChatServerWindow")) { found = hwnd; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static int Children(IntPtr hwnd) {
+        int count = 0;
+        EnumChildWindows(hwnd, (child, value) => { count++; return true; }, IntPtr.Zero);
+        return count;
+    }
+    public static bool Ready(IntPtr hwnd) { return hwnd != IntPtr.Zero && GetWindowLongPtr(hwnd,-21) != IntPtr.Zero && Children(hwnd) >= 10; }
+}
+'@
+try {
+    foreach ($name in @('voicechat-client', 'voicechat-server')) {
+        $process = Start-Process -FilePath (Join-Path $destination "$name.exe") -WorkingDirectory $destination -WindowStyle Hidden -PassThru
+        try {
+            $deadline = [DateTime]::UtcNow.AddSeconds(10)
+            do {
+                Start-Sleep -Milliseconds 100
+                $window = [VoiceSmoke]::Find($process.Id)
+            } while (-not [VoiceSmoke]::Ready($window) -and -not $process.HasExited -and [DateTime]::UtcNow -lt $deadline)
+            if ($window -eq [IntPtr]::Zero) { throw "$name did not open a window" }
+            if (-not [VoiceSmoke]::Ready($window)) { throw "$name controls did not initialize" }
+            $process.Refresh()
+            Write-Output "$name GUI opened; idle working set: $([Math]::Round($process.WorkingSet64/1MB,1)) MiB"
+            [void][VoiceSmoke]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
+            if (-not $process.WaitForExit(5000)) { throw "$name did not close" }
+            if ($process.ExitCode -ne 0) { throw "$name exit code $($process.ExitCode)" }
+        } finally { if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() } }
+    }
+    foreach ($file in @('START-HERE.html','USER_GUIDE.md','THIRD-PARTY-NOTICES.txt')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $destination $file))) { throw "Missing $file" }
+    }
+} finally {
+    $uninstaller = Join-Path $destination 'unins000.exe'
+    if (Test-Path -LiteralPath $uninstaller) {
+        $uninstall = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -WindowStyle Hidden -PassThru -Wait
+        if ($uninstall.ExitCode -ne 0) { throw "Uninstall failed: $($uninstall.ExitCode)" }
+    }
+}
+if (Test-Path -LiteralPath $registryKey) { throw 'Uninstaller left the application registration behind' }
+Write-Output 'Installation, GUI launch, close and uninstallation passed.'
