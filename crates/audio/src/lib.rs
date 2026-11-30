@@ -1,4 +1,6 @@
+mod noise;
 mod resample;
+pub use noise::NoiseReduction;
 use resample::Resampler;
 use std::{
     collections::VecDeque,

@@ -6,13 +6,13 @@ $root = (Resolve-Path "$PSScriptRoot\..").Path
 $registryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{F1D39875-2203-4D21-9D10-1D6AD90733EA}_is1'
 $destination = Join-Path $root 'target\install-smoke'
 if (Test-Path -LiteralPath $destination) { throw 'Test destination already exists; choose a clean workspace.' }
-$installer = Join-Path $root 'target\dist\VoicChat-Setup-0.3.0-windows-x64.exe'
+$installer = Join-Path $root 'target\dist\VoicChat-Setup-0.3.2-windows-x64.exe'
 if (Test-Path -LiteralPath $registryKey) {
     $registryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{0CD1F255-B266-48E4-B76B-2F3746601C2A}_is1'
     if (Test-Path -LiteralPath $registryKey) { throw 'A previous test installation is still registered.' }
     & $InnoCompiler /Q /DSmokeTest (Join-Path $root 'packaging\voicechat.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the isolated test installer' }
-    $installer = Join-Path $root 'target\dist\VoicChat-Smoke-0.3.0-windows-x64.exe'
+    $installer = Join-Path $root 'target\dist\VoicChat-Smoke-0.3.2-windows-x64.exe'
 }
 $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',"/DIR=$destination" -WindowStyle Hidden -PassThru -Wait
 if ($install.ExitCode -ne 0) { throw "Install failed: $($install.ExitCode)" }
@@ -27,6 +27,8 @@ public static class VoiceSmoke {
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint process);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int size);
     [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);
+    [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+    [DllImport("user32.dll", EntryPoint="SendMessageW")] public static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     public static IntPtr Find(uint process) {
         IntPtr found = IntPtr.Zero;
@@ -55,7 +57,14 @@ try {
         }
         $previousLocalAppData = $env:LOCALAPPDATA
         $previousLogLevel = $env:RUST_LOG
-        $testAppData = Join-Path $root 'target\smoke-appdata'
+        $role = $name.Substring('voicechat-'.Length)
+        $testAppData = Join-Path $root "target\smoke-appdata-$PID"
+        $themeFolder = Join-Path $testAppData 'VoicChat'
+        New-Item -ItemType Directory -Force -Path $themeFolder | Out-Null
+        $themeFile = Join-Path $themeFolder "$role-theme.txt"
+        $initialChoice = if ($role -eq 'client') { 1 } else { 0 }
+        $labels = @('light', 'dark')
+        [IO.File]::WriteAllText($themeFile, $labels[$initialChoice])
         try {
             $env:LOCALAPPDATA = $testAppData
             $env:RUST_LOG = 'info'
@@ -72,12 +81,31 @@ try {
             } while (-not [VoiceSmoke]::Ready($window) -and -not $process.HasExited -and [DateTime]::UtcNow -lt $deadline)
             if ($window -eq [IntPtr]::Zero) { throw "$name did not open a window" }
             if (-not [VoiceSmoke]::Ready($window)) { throw "$name controls did not initialize" }
+            $themeId = if ($role -eq 'client') { 10 } else { 7 }
+            $selector = [VoiceSmoke]::GetDlgItem($window, $themeId)
+            if ($selector -eq [IntPtr]::Zero) { throw "$name theme selector is missing" }
+            if ([VoiceSmoke]::SendMessage($selector, 0x0146, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne 2) {
+                throw "$name must offer exactly two themes"
+            }
+            if ([VoiceSmoke]::SendMessage($selector, 0x0147, [IntPtr]::Zero, [IntPtr]::Zero).ToInt32() -ne $initialChoice) {
+                throw "$name did not load its own saved theme"
+            }
+            foreach ($choice in @((1 - $initialChoice), $initialChoice)) {
+                [void][VoiceSmoke]::SendMessage($selector, 0x014e, [IntPtr]$choice, [IntPtr]::Zero)
+                [void][VoiceSmoke]::PostMessage($window, 0x0111, [IntPtr](0x10000 + $themeId), $selector)
+                $themeDeadline = [DateTime]::UtcNow.AddSeconds(3)
+                do {
+                    Start-Sleep -Milliseconds 50
+                    $saved = [IO.File]::ReadAllText($themeFile).Trim()
+                } while ($saved -ne $labels[$choice] -and [DateTime]::UtcNow -lt $themeDeadline)
+                if ($saved -ne $labels[$choice]) { throw "$name did not save theme $($labels[$choice])" }
+            }
+            Write-Output "$name loaded its theme and switched both ways"
             $process.Refresh()
             Write-Output "$name GUI opened; idle working set: $([Math]::Round($process.WorkingSet64/1MB,1)) MiB"
             [void][VoiceSmoke]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
             if (-not $process.WaitForExit(5000)) { throw "$name did not close" }
             if ($process.ExitCode -ne 0) { throw "$name exit code $($process.ExitCode)" }
-            $role = $name.Substring('voicechat-'.Length)
             $log = Get-ChildItem -LiteralPath (Join-Path $testAppData 'VoicChat\logs') -Filter "$role-*-$($process.Id).log"
             if (-not $log -or -not (Select-String -LiteralPath $log.FullName -Pattern 'VoicChat started' -SimpleMatch)) {
                 throw "$name did not write its startup event to the test log"

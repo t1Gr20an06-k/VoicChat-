@@ -7,6 +7,9 @@ use std::{
 };
 const LIMIT: u64 = 1024 * 1024;
 
+#[cfg(windows)]
+pub mod theme;
+
 pub fn log_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)

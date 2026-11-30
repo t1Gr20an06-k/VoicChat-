@@ -8,6 +8,7 @@ use std::{
     sync::{atomic::Ordering, Arc},
     thread::JoinHandle,
 };
+use voicechat_support::theme::Theme;
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH},
@@ -22,12 +23,16 @@ const VOLUME: usize = 5;
 const BROWSE: usize = 6;
 const AUDIO_TEST: usize = 7;
 const LOGS: usize = 8;
+const NOISE_REDUCTION: usize = 9;
+const THEME_SELECTOR: usize = 10;
 
 struct State {
+    theme: Theme,
     fields: Vec<HWND>,
     button: HWND,
     mute: HWND,
     ptt: HWND,
+    noise_reduction: HWND,
     status: HWND,
     people: HWND,
     volume: HWND,
@@ -93,7 +98,9 @@ fn run_inner(args: Args) -> Result<()> {
                 return Err(error);
             }
         };
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(state)) as isize);
+        let state = Box::into_raw(Box::new(state));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+        (*state).theme.apply(hwnd);
         SetTimer(hwnd, 1, 200, None);
         ShowWindow(hwnd, SW_SHOW);
         let mut message: MSG = zeroed();
@@ -110,6 +117,7 @@ fn run_inner(args: Args) -> Result<()> {
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
             if !state.is_null()
                 && (*state).worker.is_some()
+                && !(*state).testing_audio
                 && matches!(message.message, WM_KEYDOWN | WM_KEYUP | WM_CHAR)
                 && message.wParam == 0x20
             {
@@ -131,6 +139,11 @@ unsafe fn control(
     rect: (i32, i32, i32, i32),
     id: usize,
 ) -> Result<HWND> {
+    let style = if class == "BUTTON" && style & BS_TYPEMASK as u32 == BS_PUSHBUTTON as u32 {
+        style | BS_OWNERDRAW as u32
+    } else {
+        style
+    };
     let hwnd = CreateWindowExW(
         0,
         wide(class).as_ptr(),
@@ -155,6 +168,7 @@ unsafe fn control(
     Ok(hwnd)
 }
 unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
+    let theme = Theme::load("client");
     let host = voicechat_audio::default_host();
     let inputs = voicechat_audio::input_devices(&host).unwrap_or_default();
     let outputs = voicechat_audio::output_devices(&host).unwrap_or_default();
@@ -206,7 +220,9 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
             hwnd,
             "COMBOBOX",
             "",
-            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+            WS_TABSTOP
+                | WS_VSCROLL
+                | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
             (150, y, 430, 220),
             0,
         )?;
@@ -223,6 +239,8 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
             .and_then(|name| values.iter().position(|item| item == name))
             .map_or(0, |i| i + 1);
         SendMessageW(combo, CB_SETCURSEL, selected, 0);
+        SendMessageW(combo, CB_SETITEMHEIGHT, usize::MAX, 20);
+        SendMessageW(combo, CB_SETITEMHEIGHT, 0, 20);
         fields.push(combo);
     }
     let mute = control(
@@ -230,7 +248,7 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
         "BUTTON",
         "Выключить микрофон",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        (16, 242, 230, 26),
+        (16, 242, 168, 26),
         MUTE,
     )?;
     let ptt = control(
@@ -238,11 +256,25 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
         "BUTTON",
         "Говорить по пробелу (PTT)",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        (270, 242, 300, 26),
+        (190, 242, 200, 26),
         PTT,
+    )?;
+    let noise_reduction = control(
+        hwnd,
+        "BUTTON",
+        "Шумоподавление",
+        WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        (400, 242, 180, 26),
+        NOISE_REDUCTION,
     )?;
     SendMessageW(mute, BM_SETCHECK, args.mute as usize, 0);
     SendMessageW(ptt, BM_SETCHECK, args.push_to_talk as usize, 0);
+    SendMessageW(
+        noise_reduction,
+        BM_SETCHECK,
+        args.noise_reduction as usize,
+        0,
+    );
     let button = control(
         hwnd,
         "BUTTON",
@@ -268,6 +300,16 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
         LOGS,
     )?;
     control(hwnd, "STATIC", "Участники", 0, (16, 326, 150, 24), 0)?;
+    control(hwnd, "STATIC", "Тема", 0, (390, 326, 55, 22), 0)?;
+    let theme_selector = control(
+        hwnd,
+        "COMBOBOX",
+        "",
+        WS_TABSTOP | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+        (450, 318, 130, 100),
+        THEME_SELECTOR,
+    )?;
+    theme.setup_selector(theme_selector);
     let people = control(
         hwnd,
         "LISTBOX",
@@ -309,10 +351,12 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
         0,
     )?;
     Ok(State {
+        theme,
         fields,
         button,
         mute,
         ptt,
+        noise_reduction,
         status,
         people,
         volume,
@@ -357,6 +401,7 @@ unsafe fn connect(state: &mut State) -> Result<()> {
         no_audio: state.no_audio,
         gui: false,
         audio_test: false,
+        noise_reduction: checked(state.noise_reduction),
     };
     anyhow::ensure!(
         !args.username.as_ref().unwrap().is_empty() && !args.password.as_ref().unwrap().is_empty(),
@@ -368,6 +413,9 @@ unsafe fn connect(state: &mut State) -> Result<()> {
     let session = Arc::new(Session::default());
     session.mute.store(args.mute, Ordering::Relaxed);
     session.ptt.store(args.push_to_talk, Ordering::Relaxed);
+    session
+        .noise_reduction
+        .store(args.noise_reduction, Ordering::Relaxed);
     session.status("Подключение...");
     state.session = session.clone();
     state.worker = Some(
@@ -399,6 +447,9 @@ unsafe fn test_audio(state: &mut State) -> Result<()> {
     let input = selected(state.fields[4], &state.inputs);
     let output = selected(state.fields[5], &state.outputs);
     let session = Arc::new(Session::default());
+    session
+        .noise_reduction
+        .store(checked(state.noise_reduction), Ordering::Relaxed);
     session.status("Запуск проверки микрофона...");
     state.session = session.clone();
     state.worker = Some(
@@ -502,7 +553,19 @@ unsafe extern "system" fn window_proc(
         return DefWindowProcW(hwnd, message, wparam, lparam);
     }
     if !ptr.is_null() {
+        if let Some(result) = (*ptr).theme.paint(hwnd, message, wparam, lparam) {
+            return result;
+        }
         match message {
+            WM_COMMAND
+                if wparam & 0xffff == THEME_SELECTOR && wparam >> 16 == CBN_SELCHANGE as usize =>
+            {
+                if let Err(error) = (*ptr).theme.change(lparam as HWND) {
+                    tracing::warn!(%error, "could not save client theme");
+                }
+                (*ptr).theme.apply(hwnd);
+                return 0;
+            }
             WM_COMMAND if wparam & 0xffff == PEOPLE && wparam >> 16 == LBN_SELCHANGE as usize => {
                 let state = &mut *ptr;
                 let index = SendMessageW(state.people, LB_GETCURSEL, 0, 0);
@@ -595,6 +658,10 @@ unsafe extern "system" fn window_proc(
                         .session
                         .ptt
                         .store(checked(state.ptt), Ordering::Relaxed),
+                    NOISE_REDUCTION => state
+                        .session
+                        .noise_reduction
+                        .store(checked(state.noise_reduction), Ordering::Relaxed),
                     _ => {}
                 }
                 return 0;
@@ -684,6 +751,9 @@ mod tests {
             SendMessageW((*ptr).ptt, BM_SETCHECK, 1, 0);
             SendMessageW(hwnd, WM_COMMAND, PTT, 0);
             assert!((&(*ptr).session).ptt.load(Ordering::Relaxed));
+            SendMessageW((*ptr).noise_reduction, BM_SETCHECK, 1, 0);
+            SendMessageW(hwnd, WM_COMMAND, NOISE_REDUCTION, 0);
+            assert!((&(*ptr).session).noise_reduction.load(Ordering::Relaxed));
             (&(*ptr).session).view.lock().unwrap().participants =
                 vec![voicechat_protocol::Participant {
                     id: 42,
@@ -721,6 +791,10 @@ mod tests {
             SendMessageW((&(*ptr).fields)[4], CB_SETCURSEL, index as usize, 0);
             test_audio(&mut *ptr).unwrap();
             assert!((*ptr).testing_audio);
+            assert!((&(*ptr).session).noise_reduction.load(Ordering::Relaxed));
+            SendMessageW((*ptr).noise_reduction, BM_SETCHECK, 0, 0);
+            SendMessageW(hwnd, WM_COMMAND, NOISE_REDUCTION, 0);
+            assert!(!(&(*ptr).session).noise_reduction.load(Ordering::Relaxed));
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while (*ptr).worker.is_some() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(20));

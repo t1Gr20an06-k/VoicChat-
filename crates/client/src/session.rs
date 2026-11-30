@@ -10,6 +10,7 @@ pub struct Session {
     pub ever_connected: AtomicBool,
     pub mute: AtomicBool,
     pub ptt: AtomicBool,
+    pub noise_reduction: AtomicBool,
     pub view: Mutex<View>,
 }
 

@@ -15,7 +15,9 @@ use quinn::{ClientConfig, Endpoint};
 use rustls::pki_types::CertificateDer;
 use tokio::time::{interval, Duration};
 use tracing::{debug, info, warn};
-use voicechat_audio::{default_host, AudioCapture, AudioPlayback, VoiceCodec, FRAME_DURATION_MS};
+use voicechat_audio::{
+    default_host, AudioCapture, AudioPlayback, NoiseReduction, VoiceCodec, FRAME_DURATION_MS,
+};
 use voicechat_protocol::{ClientControl, ServerControl, VoicePacket, PROTOCOL_VERSION};
 
 #[cfg(test)]
@@ -84,6 +86,8 @@ struct Args {
     gui: bool,
     #[arg(long, help = "Локально прослушать микрофон через Opus без сервера")]
     audio_test: bool,
+    #[arg(long, help = "Включить шумоподавление микрофона")]
+    noise_reduction: bool,
 }
 
 struct AudioRuntime {
@@ -118,6 +122,9 @@ fn main() -> Result<()> {
     let session = Arc::new(Session::default());
     session.mute.store(args.mute, Ordering::Relaxed);
     session.ptt.store(args.push_to_talk, Ordering::Relaxed);
+    session
+        .noise_reduction
+        .store(args.noise_reduction, Ordering::Relaxed);
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -143,6 +150,7 @@ pub(crate) async fn local_audio_test(
 ) -> Result<()> {
     let audio = start_audio(input.as_deref(), output.as_deref())?;
     let mut codec = VoiceCodec::new()?;
+    let mut noise = NoiseReduction::default();
     session.status(
         "Проверка микрофона: вы слышите себя через Opus. Используйте наушники. Сервер не нужен.",
     );
@@ -155,7 +163,8 @@ pub(crate) async fn local_audio_test(
             _ = tokio::signal::ctrl_c() => break,
             _ = tick.tick() => {
                 let frame = audio.captured.lock().unwrap().pop_front();
-                if let Some(frame) = frame {
+                if let Some(mut frame) = frame {
+                    noise.process(&mut frame, session.noise_reduction.load(Ordering::Relaxed));
                     let encoded = codec.encode(&frame)?;
                     let decoded = codec.decode(&encoded)?;
                     mixer::enqueue(&mut audio.playback.lock().unwrap(), decoded);
@@ -325,6 +334,7 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
                 }
             };
             let mut sequence = 0u64;
+            let mut noise = NoiseReduction::default();
             let mut talk_start = true;
             let started = Instant::now();
             let mut tick = interval(Duration::from_millis(FRAME_DURATION_MS as u64 / 2));
@@ -336,6 +346,9 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
                 }
                 let speaking = !session.mute.load(Ordering::Relaxed)
                     && (!session.ptt.load(Ordering::Relaxed) || ptt_pressed());
+                if !speaking {
+                    noise.reset();
+                }
                 let frame = capture_queue.lock().ok().and_then(|mut queue| {
                     if !speaking {
                         talk_start = true;
@@ -345,7 +358,8 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
                         queue.pop_front()
                     }
                 });
-                let Some(frame) = frame else { continue };
+                let Some(mut frame) = frame else { continue };
+                noise.process(&mut frame, session.noise_reduction.load(Ordering::Relaxed));
                 let payload = match codec.encode(&frame) {
                     Ok(payload) => payload,
                     Err(error) => {

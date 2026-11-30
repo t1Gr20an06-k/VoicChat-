@@ -1,4 +1,4 @@
-#define AppVersion "0.3.0"
+#define AppVersion "0.3.2"
 #ifdef SmokeTest
   #define InstallId "{{0CD1F255-B266-48E4-B76B-2F3746601C2A}"
   #define InstallName "VoicChat Installer Test"
@@ -37,7 +37,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Создать ярлык VoicChat на рабочем столе"; Flags: unchecked
 
 [Files]
-Source: "..\target\dist\VoicChat-0.3.0-windows-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\target\dist\VoicChat-0.3.2-windows-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\VoicChat"; Filename: "{app}\voicechat-client.exe"; WorkingDir: "{app}"

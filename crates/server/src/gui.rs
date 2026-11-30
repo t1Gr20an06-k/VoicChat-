@@ -5,6 +5,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     thread::JoinHandle,
 };
+use voicechat_support::theme::Theme;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -15,7 +16,10 @@ use windows_sys::Win32::{
     },
 };
 
+const THEME_SELECTOR: usize = 7;
+
 struct State {
+    theme: Theme,
     folder: HWND,
     bind: HWND,
     username: HWND,
@@ -74,7 +78,9 @@ fn run_inner() -> Result<()> {
         );
         anyhow::ensure!(!hwnd.is_null(), "Не удалось создать окно сервера");
         let state = create(hwnd)?;
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(state)) as isize);
+        let state = Box::into_raw(Box::new(state));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+        (*state).theme.apply(hwnd);
         SetTimer(hwnd, 1, 200, None);
         ShowWindow(hwnd, SW_SHOW);
         let mut msg: MSG = zeroed();
@@ -100,6 +106,11 @@ unsafe fn control(
     rect: (i32, i32, i32, i32),
     id: usize,
 ) -> Result<HWND> {
+    let style = if class == "BUTTON" {
+        style | BS_OWNERDRAW as u32
+    } else {
+        style
+    };
     let h = CreateWindowExW(
         0,
         wide(class).as_ptr(),
@@ -119,6 +130,7 @@ unsafe fn control(
     Ok(h)
 }
 unsafe fn create(hwnd: HWND) -> Result<State> {
+    let theme = Theme::load("server");
     let default = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .context("Не найдена папка LOCALAPPDATA")?
@@ -149,6 +161,16 @@ unsafe fn create(hwnd: HWND) -> Result<State> {
         (176, 82, 250, 26),
         0,
     )?;
+    control(hwnd, "STATIC", "Тема", 0, (450, 86, 54, 22), 0)?;
+    let theme_selector = control(
+        hwnd,
+        "COMBOBOX",
+        "",
+        WS_TABSTOP | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+        (510, 82, 136, 100),
+        THEME_SELECTOR,
+    )?;
+    theme.setup_selector(theme_selector);
     let toggle = control(
         hwnd,
         "BUTTON",
@@ -233,6 +255,7 @@ unsafe fn create(hwnd: HWND) -> Result<State> {
         0,
     )?;
     let state = State {
+        theme,
         folder,
         bind,
         username,
@@ -415,7 +438,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         return DefWindowProcW(hwnd, msg, w, l);
     }
     if !ptr.is_null() {
+        if let Some(result) = (*ptr).theme.paint(hwnd, msg, w, l) {
+            return result;
+        }
         match msg {
+            WM_COMMAND if w & 0xffff == THEME_SELECTOR && w >> 16 == CBN_SELCHANGE as usize => {
+                if let Err(error) = (*ptr).theme.change(l as HWND) {
+                    tracing::warn!(%error, "could not save server theme");
+                }
+                (*ptr).theme.apply(hwnd);
+                return 0;
+            }
             WM_COMMAND if w >> 16 == BN_CLICKED as usize => {
                 if let Err(e) = action(hwnd, &mut *ptr, w & 0xffff) {
                     tracing::error!(error = %e, "server action failed");

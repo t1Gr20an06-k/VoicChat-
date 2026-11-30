@@ -12,6 +12,8 @@ struct Settings {
     output_device: Option<String>,
     mute: bool,
     push_to_talk: bool,
+    #[serde(default)]
+    noise_reduction: bool,
 }
 fn path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("VoicChat").join("client.json"))
@@ -35,6 +37,7 @@ pub fn load(args: &mut Args) {
     args.output_device = s.output_device;
     args.mute = s.mute;
     args.push_to_talk = s.push_to_talk;
+    args.noise_reduction = s.noise_reduction;
 }
 pub fn save(args: &Args) -> Result<()> {
     let path = path().context("LOCALAPPDATA unavailable")?;
@@ -51,6 +54,7 @@ fn serialize(args: &Args) -> Result<Vec<u8>> {
         output_device: args.output_device.clone(),
         mute: args.mute,
         push_to_talk: args.push_to_talk,
+        noise_reduction: args.noise_reduction,
     })?)
 }
 #[cfg(test)]
@@ -65,17 +69,30 @@ mod tests {
             "alice",
             "--password",
             "secret-never-save",
+            "--noise-reduction",
         ]);
         let bytes = serialize(&args).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         assert!(!text.contains("secret-never-save"));
         assert!(!text.contains("password"));
+        assert!(
+            serde_json::from_str::<Settings>(&text)
+                .unwrap()
+                .noise_reduction
+        );
         assert_eq!(
             serde_json::from_str::<Settings>(&text)
                 .unwrap()
                 .username
                 .as_deref(),
             Some("alice")
+        );
+        let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+        old.as_object_mut().unwrap().remove("noise_reduction");
+        assert!(
+            !serde_json::from_value::<Settings>(old)
+                .unwrap()
+                .noise_reduction
         );
     }
 }
