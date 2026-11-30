@@ -13,17 +13,17 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use quinn::{ClientConfig, Endpoint};
 use rustls::pki_types::CertificateDer;
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    time::{interval, Duration},
-};
+use tokio::time::{interval, Duration};
 use tracing::{debug, info, warn};
 use voicechat_audio::{default_host, AudioCapture, AudioPlayback, VoiceCodec, FRAME_DURATION_MS};
 use voicechat_protocol::{ClientControl, ServerControl, VoicePacket, PROTOCOL_VERSION};
 
+#[cfg(test)]
+mod connection_tests;
 #[cfg(windows)]
 mod gui;
 mod mixer;
+mod reconnect;
 mod session;
 mod settings;
 use session::Session;
@@ -82,6 +82,8 @@ struct Args {
         help = "Открыть минимальное окно Windows"
     )]
     gui: bool,
+    #[arg(long, help = "Локально прослушать микрофон через Opus без сервера")]
+    audio_test: bool,
 }
 
 struct AudioRuntime {
@@ -100,9 +102,7 @@ fn main() -> Result<()> {
             );
         }
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
-        .init();
+    voicechat_support::init("client");
     let mut args = Args::parse();
     if std::env::args_os().len() == 1 {
         settings::load(&mut args);
@@ -126,13 +126,48 @@ fn main() -> Result<()> {
 }
 
 pub(crate) async fn run(args: Args, session: Arc<Session>) -> Result<()> {
+    if args.audio_test {
+        return local_audio_test(args.input_device, args.output_device, session).await;
+    }
     tokio::select! {
-        result = run_inner(args, session.clone()) => result,
+        result = reconnect::drive(session.clone(), || run_inner(&args, session.clone())) => result,
+        _ = tokio::signal::ctrl_c() => Ok(()),
         _ = session.cancelled() => Ok(()),
     }
 }
 
-async fn run_inner(args: Args, session: Arc<Session>) -> Result<()> {
+pub(crate) async fn local_audio_test(
+    input: Option<String>,
+    output: Option<String>,
+    session: Arc<Session>,
+) -> Result<()> {
+    let audio = start_audio(input.as_deref(), output.as_deref())?;
+    let mut codec = VoiceCodec::new()?;
+    session.status(
+        "Проверка микрофона: вы слышите себя через Opus. Используйте наушники. Сервер не нужен.",
+    );
+    info!("local microphone test started");
+    let mut tick = interval(Duration::from_millis(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = session.cancelled() => break,
+            _ = tokio::signal::ctrl_c() => break,
+            _ = tick.tick() => {
+                let frame = audio.captured.lock().unwrap().pop_front();
+                if let Some(frame) = frame {
+                    let encoded = codec.encode(&frame)?;
+                    let decoded = codec.decode(&encoded)?;
+                    mixer::enqueue(&mut audio.playback.lock().unwrap(), decoded);
+                }
+            }
+        }
+    }
+    info!("local microphone test stopped");
+    Ok(())
+}
+
+async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
     session.status("Подключение...");
     let certificate = fs::read(&args.ca_cert)
         .with_context(|| format!("reading CA certificate {}", args.ca_cert.display()))?;
@@ -143,47 +178,58 @@ async fn run_inner(args: Args, session: Arc<Session>) -> Result<()> {
     let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots))
         .context("creating QUIC client configuration")?;
     let mut transport = quinn::TransportConfig::default();
-    transport.keep_alive_interval(Some(Duration::from_secs(5)));
+    transport.keep_alive_interval(Some(Duration::from_secs(2)));
+    transport.max_idle_timeout(Some(Duration::from_secs(10).try_into()?));
     client_config.transport_config(Arc::new(transport));
 
     let mut endpoint = Endpoint::client(args.bind).context("binding local client endpoint")?;
     endpoint.set_default_client_config(client_config);
-    let connection = endpoint
-        .connect(args.server, "voicechat")?
-        .await
-        .context("connecting to voice server")?;
+    let connection = tokio::time::timeout(
+        Duration::from_secs(10),
+        endpoint.connect(args.server, "voicechat")?,
+    )
+    .await
+    .map_err(|_| reconnect::Retryable("Сервер не ответил"))?
+    .context("connecting to voice server")?;
     info!(server = %args.server, "connected to voice server");
 
-    let (mut send, recv) = connection
+    let (mut send, mut recv) = connection
         .open_bi()
         .await
         .context("opening control stream")?;
     let hello = ClientControl::Hello {
         protocol: PROTOCOL_VERSION,
-        username: args.username.context("укажите --username")?,
-        password: args.password.context("укажите --password")?,
+        username: args.username.clone().context("укажите --username")?,
+        password: args.password.clone().context("укажите --password")?,
     };
     send.write_all(&hello.to_line()?)
         .await
         .context("sending hello")?;
     send.finish().context("finishing hello")?;
 
-    let mut reader = BufReader::new(recv);
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
+    let data = tokio::time::timeout(Duration::from_secs(10), recv.read_to_end(16_384))
         .await
-        .context("reading server response")?;
+        .map_err(|_| reconnect::Retryable("Сервер не ответил при входе"))??;
     let response: ServerControl =
-        serde_json::from_str(line.trim()).context("decoding server response")?;
+        serde_json::from_slice(&data).context("decoding server response")?;
     let user_id = match response {
         ServerControl::Welcome {
-            user_id, username, ..
+            protocol,
+            user_id,
+            username,
+            ..
         } => {
+            anyhow::ensure!(
+                protocol == PROTOCOL_VERSION,
+                "Несовместимая версия протокола сервера"
+            );
             println!("Подключено: {} (id {})", username, user_id);
             user_id
         }
         ServerControl::Error { code, message } => {
+            if code == "already_connected" && session.ever_connected.load(Ordering::Relaxed) {
+                return Err(reconnect::Retryable("Предыдущее соединение ещё закрывается").into());
+            }
             anyhow::bail!("{}: {}", code, message);
         }
         _ => anyhow::bail!("неожиданный ответ сервера"),
@@ -196,6 +242,8 @@ async fn run_inner(args: Args, session: Arc<Session>) -> Result<()> {
         println!("Микрофон и устройство вывода подключены.");
         Some(audio)
     };
+    session.connected.store(true, Ordering::Relaxed);
+    session.ever_connected.store(true, Ordering::Relaxed);
     session.status(if args.no_audio {
         "Подключено (без аудио)"
     } else {
@@ -233,7 +281,7 @@ async fn run_inner(args: Args, session: Arc<Session>) -> Result<()> {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
-                _ = receive_session.cancelled() => break,
+                _ = receive_session.cancelled() => return Ok::<(), quinn::ConnectionError>(()),
                 _ = tick.tick(), if playback_queue.is_some() => {
                     let view = receive_session.view.lock().unwrap();
                     if view.roster_received {
@@ -257,7 +305,7 @@ async fn run_inner(args: Args, session: Arc<Session>) -> Result<()> {
                         }
                         Err(error) => warn!(%error, "invalid voice packet received"),
                     },
-                    Err(error) => { warn!(%error, "voice receive loop ended"); break; }
+                    Err(error) => { warn!(%error, "voice receive loop ended"); return Err(error); }
                 }
             }
         }
@@ -338,7 +386,7 @@ async fn run_inner(args: Args, session: Arc<Session>) -> Result<()> {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
         } => {},
-        _ = receive_task => { anyhow::bail!("Соединение с сервером закрыто"); },
+        result = receive_task => { result.context("voice receive task failed")??; },
     }
     session.stop.store(true, Ordering::Relaxed);
     if let Some(task) = send_task {

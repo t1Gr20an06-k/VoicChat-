@@ -131,9 +131,7 @@ fn main() -> Result<()> {
             );
         }
     }
-    tracing_subscriber::fmt()
-        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()))
-        .init();
+    voicechat_support::init("server");
 
     #[cfg(windows)]
     if std::env::args_os().len() == 1 {
@@ -306,7 +304,8 @@ async fn handle_connection(
                     },
                 )
                 .await?;
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
                 return Ok(());
             }
             let user = match users.users.iter().find(|user| user.username == username) {
@@ -320,7 +319,8 @@ async fn handle_connection(
                         },
                     )
                     .await?;
-                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped())
+                        .await;
                     return Ok(());
                 }
             };
@@ -334,7 +334,8 @@ async fn handle_connection(
                     },
                 )
                 .await?;
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
                 return Ok(());
             }
             (user.username.clone(), user.id)
@@ -356,7 +357,7 @@ async fn handle_connection(
                 },
             )
             .await?;
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
             return Ok(());
         }
         if active.contains_key(&user_id) {
@@ -368,7 +369,7 @@ async fn handle_connection(
                 },
             )
             .await?;
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
             return Ok(());
         }
         send_control(

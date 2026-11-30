@@ -1,3 +1,5 @@
+mod resample;
+use resample::Resampler;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
@@ -153,14 +155,8 @@ impl AudioCapture {
             .default_input_config()
             .map_err(|error| AudioError::Backend(error.to_string()))?;
         let config = supported.config();
-        if config.sample_rate.0 != SAMPLE_RATE {
-            return Err(AudioError::Backend(format!(
-                "микрофон использует {} Гц, требуется {} Гц",
-                config.sample_rate.0, SAMPLE_RATE
-            )));
-        }
         let channels = config.channels as usize;
-        let err_fn = |error| eprintln!("audio input error: {error}");
+        let err_fn = |error| tracing::error!(%error, "audio input error");
         let stream = match supported.sample_format() {
             SampleFormat::I16 => build_input::<i16>(device, &config, channels, frames, err_fn)?,
             SampleFormat::U16 => build_input::<u16>(device, &config, channels, frames, err_fn)?,
@@ -184,14 +180,8 @@ impl AudioPlayback {
             .default_output_config()
             .map_err(|error| AudioError::Backend(error.to_string()))?;
         let config = supported.config();
-        if config.sample_rate.0 != SAMPLE_RATE {
-            return Err(AudioError::Backend(format!(
-                "устройство вывода использует {} Гц, требуется {} Гц",
-                config.sample_rate.0, SAMPLE_RATE
-            )));
-        }
         let channels = config.channels as usize;
-        let err_fn = |error| eprintln!("audio output error: {error}");
+        let err_fn = |error| tracing::error!(%error, "audio output error");
         let stream = match supported.sample_format() {
             SampleFormat::I16 => build_output::<i16>(device, &config, channels, samples, err_fn)?,
             SampleFormat::U16 => build_output::<u16>(device, &config, channels, samples, err_fn)?,
@@ -216,6 +206,7 @@ where
     T: cpal::SizedSample + cpal::Sample + Send + 'static,
     i16: cpal::FromSample<T>,
 {
+    let mut converter = Resampler::new(config.sample_rate.0, SAMPLE_RATE)?;
     let mut pending = Vec::with_capacity(FRAME_SAMPLES);
     let stream = device
         .build_input_stream(
@@ -227,16 +218,21 @@ where
                         .map(|sample| sample.to_sample::<i16>() as i32)
                         .sum::<i32>()
                         / frame.len().max(1) as i32;
-                    pending.push(mixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
-                    if pending.len() == FRAME_SAMPLES {
-                        if let Ok(mut queue) = frames.lock() {
-                            if queue.len() >= 5 {
-                                queue.pop_front();
+                    converter.push(
+                        mixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                        |sample| {
+                            pending.push(sample);
+                            if pending.len() == FRAME_SAMPLES {
+                                if let Ok(mut queue) = frames.lock() {
+                                    if queue.len() >= 5 {
+                                        queue.pop_front();
+                                    }
+                                    queue.push_back(std::mem::take(&mut pending));
+                                }
+                                pending = Vec::with_capacity(FRAME_SAMPLES);
                             }
-                            queue.push_back(std::mem::take(&mut pending));
-                        }
-                        pending = Vec::with_capacity(FRAME_SAMPLES);
-                    }
+                        },
+                    );
                 }
             },
             err_fn,
@@ -256,13 +252,18 @@ fn build_output<T>(
 where
     T: cpal::SizedSample + cpal::Sample + cpal::FromSample<i16> + Send + 'static,
 {
+    let mut converter = Resampler::new(SAMPLE_RATE, config.sample_rate.0)?;
+    let mut ready = VecDeque::with_capacity(32);
     let stream = device
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
                 if let Ok(mut queue) = samples.lock() {
                     for frame in data.chunks_mut(channels.max(1)) {
-                        let sample = queue.pop_front().unwrap_or(0).to_sample::<T>();
+                        while ready.is_empty() {
+                            converter.push(queue.pop_front().unwrap_or(0), |s| ready.push_back(s));
+                        }
+                        let sample = ready.pop_front().unwrap().to_sample::<T>();
                         for channel in frame {
                             *channel = sample;
                         }

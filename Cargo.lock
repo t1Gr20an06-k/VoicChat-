@@ -1752,21 +1752,23 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voicechat-audio"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cpal",
  "opus-rs",
  "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
 name = "voicechat-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
  "cpal",
  "quinn",
+ "rcgen",
  "rustls",
  "serde",
  "serde_json",
@@ -1775,12 +1777,13 @@ dependencies = [
  "tracing-subscriber",
  "voicechat-audio",
  "voicechat-protocol",
+ "voicechat-support",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "voicechat-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1789,7 +1792,7 @@ dependencies = [
 
 [[package]]
 name = "voicechat-server"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1807,6 +1810,16 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "voicechat-protocol",
+ "voicechat-support",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "voicechat-support"
+version = "0.3.0"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
  "windows-sys 0.59.0",
 ]
 

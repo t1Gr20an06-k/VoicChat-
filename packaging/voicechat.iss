@@ -1,18 +1,27 @@
-#define AppVersion "0.2.0"
+#define AppVersion "0.3.0"
+#ifdef SmokeTest
+  #define InstallId "{{0CD1F255-B266-48E4-B76B-2F3746601C2A}"
+  #define InstallName "VoicChat Installer Test"
+  #define OutputName "VoicChat-Smoke-" + AppVersion + "-windows-x64"
+#else
+  #define InstallId "{{F1D39875-2203-4D21-9D10-1D6AD90733EA}"
+  #define InstallName "VoicChat"
+  #define OutputName "VoicChat-Setup-" + AppVersion + "-windows-x64"
+#endif
 [Setup]
-AppId={{F1D39875-2203-4D21-9D10-1D6AD90733EA}
-AppName=VoicChat
+AppId={#InstallId}
+AppName={#InstallName}
 AppVersion={#AppVersion}
 AppPublisher=VoicChat contributors
 AppPublisherURL=https://github.com/t1Gr20an06-k/VoicChat-
-DefaultDirName={localappdata}\Programs\VoicChat
-DefaultGroupName=VoicChat
+DefaultDirName={localappdata}\Programs\{#InstallName}
+DefaultGroupName={#InstallName}
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir=..\target\dist
-OutputBaseFilename=VoicChat-Setup-{#AppVersion}-windows-x64
+OutputBaseFilename={#OutputName}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -28,7 +37,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Создать ярлык VoicChat на рабочем столе"; Flags: unchecked
 
 [Files]
-Source: "..\target\dist\VoicChat-0.2.0-windows-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\target\dist\VoicChat-0.3.0-windows-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\VoicChat"; Filename: "{app}\voicechat-client.exe"; WorkingDir: "{app}"

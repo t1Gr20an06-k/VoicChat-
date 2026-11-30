@@ -31,6 +31,7 @@ struct State {
 pub fn run() -> Result<()> {
     let result = run_inner();
     if let Err(error) = &result {
+        tracing::error!(%error, "server window failed");
         unsafe {
             MessageBoxW(
                 null_mut(),
@@ -206,6 +207,14 @@ unsafe fn create(hwnd: HWND) -> Result<State> {
         (260, 210, 220, 30),
         3,
     )?;
+    control(
+        hwnd,
+        "BUTTON",
+        "Журналы",
+        WS_TABSTOP,
+        (494, 210, 152, 30),
+        6,
+    )?;
     let users = control(
         hwnd,
         "LISTBOX",
@@ -253,6 +262,9 @@ unsafe fn refresh_users(state: &State) -> Result<()> {
     Ok(())
 }
 unsafe fn action(hwnd: HWND, state: &mut State, id: usize) -> Result<()> {
+    if id == 6 {
+        return voicechat_support::open_logs().map_err(Into::into);
+    }
     let data_dir = PathBuf::from(read_text(state.folder));
     anyhow::ensure!(data_dir.is_absolute(), "Укажите полный путь к папке данных");
     match id {
@@ -380,7 +392,10 @@ unsafe fn refresh(state: &mut State) {
         let result = state.worker.take().unwrap().join();
         *state.message.lock().unwrap() = match result {
             Ok(Ok(())) => "Сервер остановлен".into(),
-            Ok(Err(e)) => format!("Ошибка: {e:#}"),
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "server stopped with error");
+                format!("Ошибка: {e:#}")
+            }
             Err(_) => "Ошибка фонового потока".into(),
         };
         for &h in &state.edits {
@@ -403,6 +418,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         match msg {
             WM_COMMAND if w >> 16 == BN_CLICKED as usize => {
                 if let Err(e) = action(hwnd, &mut *ptr, w & 0xffff) {
+                    tracing::error!(error = %e, "server action failed");
                     *(*ptr).message.lock().unwrap() = format!("Ошибка: {e:#}");
                 }
                 return 0;

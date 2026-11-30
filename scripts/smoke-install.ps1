@@ -1,12 +1,19 @@
 # Run after build-release.ps1. Installs into target/, checks the actual GUI EXEs,
-# then uninstalls that test copy. Never reuses an existing VoicChat installation.
+# then uninstalls that test copy. Use a separate installer identity if VoicChat is installed.
+param([string]$InnoCompiler = "$PSScriptRoot\..\target\tools\inno\ISCC.exe")
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path "$PSScriptRoot\..").Path
 $registryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{F1D39875-2203-4D21-9D10-1D6AD90733EA}_is1'
-if (Test-Path -LiteralPath $registryKey) { throw 'VoicChat is already installed; use a clean Windows test account.' }
 $destination = Join-Path $root 'target\install-smoke'
 if (Test-Path -LiteralPath $destination) { throw 'Test destination already exists; choose a clean workspace.' }
-$installer = Join-Path $root 'target\dist\VoicChat-Setup-0.2.0-windows-x64.exe'
+$installer = Join-Path $root 'target\dist\VoicChat-Setup-0.3.0-windows-x64.exe'
+if (Test-Path -LiteralPath $registryKey) {
+    $registryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{0CD1F255-B266-48E4-B76B-2F3746601C2A}_is1'
+    if (Test-Path -LiteralPath $registryKey) { throw 'A previous test installation is still registered.' }
+    & $InnoCompiler /Q /DSmokeTest (Join-Path $root 'packaging\voicechat.iss')
+    if ($LASTEXITCODE -ne 0) { throw 'Could not build the isolated test installer' }
+    $installer = Join-Path $root 'target\dist\VoicChat-Smoke-0.3.0-windows-x64.exe'
+}
 $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',"/DIR=$destination" -WindowStyle Hidden -PassThru -Wait
 if ($install.ExitCode -ne 0) { throw "Install failed: $($install.ExitCode)" }
 Add-Type -TypeDefinition @'
@@ -41,7 +48,22 @@ public static class VoiceSmoke {
 '@
 try {
     foreach ($name in @('voicechat-client', 'voicechat-server')) {
-        $process = Start-Process -FilePath (Join-Path $destination "$name.exe") -WorkingDirectory $destination -WindowStyle Hidden -PassThru
+        $installedExe = Join-Path $destination "$name.exe"
+        $compiledExe = Join-Path $root "target\release\$name.exe"
+        if ((Get-FileHash -LiteralPath $installedExe).Hash -ne (Get-FileHash -LiteralPath $compiledExe).Hash) {
+            throw "Installed $name does not match the compiled EXE"
+        }
+        $previousLocalAppData = $env:LOCALAPPDATA
+        $previousLogLevel = $env:RUST_LOG
+        $testAppData = Join-Path $root 'target\smoke-appdata'
+        try {
+            $env:LOCALAPPDATA = $testAppData
+            $env:RUST_LOG = 'info'
+            $process = Start-Process -FilePath $installedExe -WorkingDirectory $destination -WindowStyle Hidden -PassThru
+        } finally {
+            $env:LOCALAPPDATA = $previousLocalAppData
+            $env:RUST_LOG = $previousLogLevel
+        }
         try {
             $deadline = [DateTime]::UtcNow.AddSeconds(10)
             do {
@@ -55,6 +77,11 @@ try {
             [void][VoiceSmoke]::PostMessage($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
             if (-not $process.WaitForExit(5000)) { throw "$name did not close" }
             if ($process.ExitCode -ne 0) { throw "$name exit code $($process.ExitCode)" }
+            $role = $name.Substring('voicechat-'.Length)
+            $log = Get-ChildItem -LiteralPath (Join-Path $testAppData 'VoicChat\logs') -Filter "$role-*-$($process.Id).log"
+            if (-not $log -or -not (Select-String -LiteralPath $log.FullName -Pattern 'VoicChat started' -SimpleMatch)) {
+                throw "$name did not write its startup event to the test log"
+            }
         } finally { if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() } }
     }
     foreach ($file in @('START-HERE.html','USER_GUIDE.md','THIRD-PARTY-NOTICES.txt')) {

@@ -20,6 +20,8 @@ const PTT: usize = 3;
 const PEOPLE: usize = 4;
 const VOLUME: usize = 5;
 const BROWSE: usize = 6;
+const AUDIO_TEST: usize = 7;
+const LOGS: usize = 8;
 
 struct State {
     fields: Vec<HWND>,
@@ -35,10 +37,13 @@ struct State {
     session: Arc<Session>,
     worker: Option<JoinHandle<Result<()>>>,
     no_audio: bool,
+    test_button: HWND,
+    testing_audio: bool,
 }
 pub fn run(args: Args) -> Result<()> {
     let result = run_inner(args);
     if let Err(error) = &result {
+        tracing::error!(%error, "client window failed");
         unsafe {
             MessageBoxW(
                 null_mut(),
@@ -246,6 +251,22 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
         (16, 280, 180, 32),
         CONNECT,
     )?;
+    let test_button = control(
+        hwnd,
+        "BUTTON",
+        "Проверить микрофон",
+        WS_TABSTOP,
+        (210, 280, 220, 32),
+        AUDIO_TEST,
+    )?;
+    control(
+        hwnd,
+        "BUTTON",
+        "Журналы",
+        WS_TABSTOP,
+        (446, 280, 134, 32),
+        LOGS,
+    )?;
     control(hwnd, "STATIC", "Участники", 0, (16, 326, 150, 24), 0)?;
     let people = control(
         hwnd,
@@ -301,6 +322,8 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
         session: Arc::new(Session::default()),
         worker: None,
         no_audio: args.no_audio,
+        test_button,
+        testing_audio: false,
     })
 }
 unsafe fn selected(hwnd: HWND, values: &[String]) -> Option<String> {
@@ -333,6 +356,7 @@ unsafe fn connect(state: &mut State) -> Result<()> {
         push_to_talk: checked(state.ptt),
         no_audio: state.no_audio,
         gui: false,
+        audio_test: false,
     };
     anyhow::ensure!(
         !args.username.as_ref().unwrap().is_empty() && !args.password.as_ref().unwrap().is_empty(),
@@ -361,6 +385,41 @@ unsafe fn connect(state: &mut State) -> Result<()> {
         EnableWindow(field, 0);
     }
     set_text(state.button, "Отключиться");
+    EnableWindow(state.test_button, 0);
+    Ok(())
+}
+unsafe fn test_audio(state: &mut State) -> Result<()> {
+    if state.worker.is_some() {
+        if state.testing_audio {
+            state.session.stop.store(true, Ordering::Relaxed);
+            EnableWindow(state.test_button, 0);
+        }
+        return Ok(());
+    }
+    let input = selected(state.fields[4], &state.inputs);
+    let output = selected(state.fields[5], &state.outputs);
+    let session = Arc::new(Session::default());
+    session.status("Запуск проверки микрофона...");
+    state.session = session.clone();
+    state.worker = Some(
+        std::thread::Builder::new()
+            .name("audio-test".into())
+            .spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()?
+                    .block_on(crate::local_audio_test(input, output, session))
+            })?,
+    );
+    state.testing_audio = true;
+    for &field in &state.fields {
+        EnableWindow(field, 0);
+    }
+    EnableWindow(state.button, 0);
+    EnableWindow(state.mute, 0);
+    EnableWindow(state.ptt, 0);
+    set_text(state.test_button, "Остановить проверку");
     Ok(())
 }
 unsafe fn refresh(state: &mut State) {
@@ -372,7 +431,10 @@ unsafe fn refresh(state: &mut State) {
         let result = state.worker.take().unwrap().join();
         let status = match result {
             Ok(Ok(())) => "Отключено".into(),
-            Ok(Err(error)) => format!("Ошибка: {error:#}"),
+            Ok(Err(error)) => {
+                tracing::error!(%error, "client session failed");
+                format!("Ошибка: {error:#}")
+            }
             Err(_) => "Ошибка фонового потока".into(),
         };
         state.session.status(status);
@@ -381,6 +443,11 @@ unsafe fn refresh(state: &mut State) {
             EnableWindow(field, 1);
         }
         EnableWindow(state.button, 1);
+        EnableWindow(state.test_button, 1);
+        EnableWindow(state.mute, 1);
+        EnableWindow(state.ptt, 1);
+        state.testing_audio = false;
+        set_text(state.test_button, "Проверить микрофон");
         set_text(state.button, "Подключиться");
     }
     let view = state.session.view.lock().unwrap();
@@ -460,6 +527,20 @@ unsafe extern "system" fn window_proc(
             WM_COMMAND if wparam >> 16 == BN_CLICKED as usize => {
                 let state = &mut *ptr;
                 match wparam & 0xffff {
+                    LOGS => {
+                        if let Err(error) = voicechat_support::open_logs() {
+                            tracing::error!(%error, "cannot open logs");
+                            state
+                                .session
+                                .status(format!("Не удалось открыть журналы: {error}"));
+                        }
+                    }
+                    AUDIO_TEST => {
+                        if let Err(error) = test_audio(state) {
+                            tracing::error!(%error, "microphone test failed");
+                            state.session.status(format!("Ошибка: {error:#}"));
+                        }
+                    }
                     BROWSE if state.worker.is_none() => {
                         use windows_sys::Win32::UI::Controls::Dialogs::*;
                         let mut path = vec![0u16; 32768];
@@ -502,6 +583,7 @@ unsafe extern "system" fn window_proc(
                     }
                     CONNECT => {
                         if let Err(error) = connect(state) {
+                            tracing::error!(%error, "connection setup failed");
                             state.session.status(format!("Ошибка: {error:#}"));
                         }
                     }
@@ -627,6 +709,27 @@ mod tests {
                 assert!(read_text((*ptr).status).contains("missing-gui-test-cert.der"));
                 assert_eq!(read_text((*ptr).button), "Подключиться");
             }
+            // Exercise the test button without opening a real microphone.
+            let missing = "VoicChat nonexistent test microphone";
+            (&mut (*ptr).inputs).push(missing.into());
+            let index = SendMessageW(
+                (&(*ptr).fields)[4],
+                CB_ADDSTRING,
+                0,
+                wide(missing).as_ptr() as isize,
+            );
+            SendMessageW((&(*ptr).fields)[4], CB_SETCURSEL, index as usize, 0);
+            test_audio(&mut *ptr).unwrap();
+            assert!((*ptr).testing_audio);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while (*ptr).worker.is_some() && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                refresh(&mut *ptr);
+            }
+            assert!((*ptr).worker.is_none());
+            assert!(!(*ptr).testing_audio);
+            assert!(read_text((*ptr).status).contains("микрофон не найден"));
+            assert_eq!(read_text((*ptr).test_button), "Проверить микрофон");
             DestroyWindow(hwnd);
         }
     }

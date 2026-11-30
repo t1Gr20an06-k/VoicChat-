@@ -6,6 +6,8 @@ use std::sync::{
 #[derive(Default)]
 pub struct Session {
     pub stop: AtomicBool,
+    pub connected: AtomicBool,
+    pub ever_connected: AtomicBool,
     pub mute: AtomicBool,
     pub ptt: AtomicBool,
     pub view: Mutex<View>,
