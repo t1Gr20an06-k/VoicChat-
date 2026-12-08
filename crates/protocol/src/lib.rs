@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+mod invite;
+pub use invite::Invitation;
+
 pub const PROTOCOL_VERSION: u16 = 2;
 pub const SESSION_REPLACED: u32 = 1;
 pub const VOICE_MAGIC: [u8; 2] = *b"VC";
@@ -22,6 +25,8 @@ pub enum ClientControl {
         password: String,
         #[serde(default)]
         session_takeover: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_token: Option<[u8; 32]>,
     },
     Ping,
 }
@@ -33,6 +38,8 @@ pub enum ServerControl {
         protocol: u16,
         user_id: u32,
         username: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_token: Option<[u8; 32]>,
     },
     Error {
         code: String,

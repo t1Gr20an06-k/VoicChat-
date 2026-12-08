@@ -17,6 +17,9 @@ use windows_sys::Win32::{
 };
 
 const THEME_SELECTOR: usize = 7;
+const SET_ROOM_PASSWORD: usize = 8;
+const DISABLE_ROOM_PASSWORD: usize = 9;
+const COPY_INVITE: usize = 10;
 
 struct State {
     theme: Theme,
@@ -25,6 +28,8 @@ struct State {
     bind: HWND,
     username: HWND,
     password: HWND,
+    room_password: HWND,
+    invite_address: HWND,
     users: HWND,
     status: HWND,
     toggle: HWND,
@@ -245,29 +250,91 @@ unsafe fn create(hwnd: HWND) -> Result<State> {
         "LISTBOX",
         "",
         WS_BORDER | WS_TABSTOP | WS_VSCROLL,
-        (16, 252, 630, 120),
+        (16, 250, 630, 93),
         0,
     )?;
-    control(hwnd,"STATIC","Сначала добавьте пользователей, затем запустите сервер.\r\nКлиентам передайте адрес ПК, логин, пароль и сохранённый сертификат.\r\nДля изменения пользователей остановите сервер. Закрытие окна останавливает сервер.",0,(16,384,630,70),0)?;
+    control(hwnd, "STATIC", "Пароль комнаты", 0, (16, 358, 142, 22), 0)?;
+    let room_password = control(
+        hwnd,
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP | (ES_PASSWORD | ES_AUTOHSCROLL) as u32,
+        (166, 354, 185, 26),
+        0,
+    )?;
+    let set_room_password = control(
+        hwnd,
+        "BUTTON",
+        "Задать пароль",
+        WS_TABSTOP,
+        (360, 354, 135, 26),
+        SET_ROOM_PASSWORD,
+    )?;
+    let disable_room_password = control(
+        hwnd,
+        "BUTTON",
+        "Убрать пароль",
+        WS_TABSTOP,
+        (504, 354, 142, 26),
+        DISABLE_ROOM_PASSWORD,
+    )?;
+    control(
+        hwnd,
+        "STATIC",
+        "Адрес приглашения",
+        0,
+        (16, 394, 149, 22),
+        0,
+    )?;
+    let invite_address = control(
+        hwnd,
+        "EDIT",
+        "",
+        WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        (166, 390, 236, 26),
+        0,
+    )?;
+    control(
+        hwnd,
+        "BUTTON",
+        "Скопировать приглашение",
+        WS_TABSTOP,
+        (412, 390, 234, 28),
+        COPY_INVITE,
+    )?;
+    control(hwnd, "STATIC", "Укажите IP:порт, по которому к вам подключаются участники.\r\nПароль комнаты передайте отдельно. Для смены пароля остановите сервер.", 0,
+        (16, 429, 630, 55), 0)?;
     let status = control(
         hwnd,
         "EDIT",
         "Готово",
         WS_BORDER | ES_READONLY as u32 | ES_MULTILINE as u32 | WS_VSCROLL,
-        (16, 460, 630, 76),
+        (16, 486, 630, 76),
         0,
     )?;
     let state = State {
         theme,
-        layout: Layout::capture(hwnd, 662, 552),
+        layout: Layout::capture(hwnd, 662, 577),
         folder,
         bind,
         username,
         password,
+        room_password,
+        invite_address,
         users,
         status,
         toggle,
-        edits: vec![folder, bind, username, password, add, remove],
+        edits: vec![
+            folder,
+            bind,
+            username,
+            password,
+            add,
+            remove,
+            room_password,
+            set_room_password,
+            disable_room_password,
+        ],
         worker: None,
         closing: false,
         stop: Arc::new(AtomicBool::new(false)),
@@ -296,6 +363,39 @@ unsafe fn action(hwnd: HWND, state: &mut State, id: usize) -> Result<()> {
     let data_dir = PathBuf::from(read_text(state.folder));
     anyhow::ensure!(data_dir.is_absolute(), "Укажите полный путь к папке данных");
     match id {
+        SET_ROOM_PASSWORD if state.worker.is_none() => {
+            let password = read_text(state.room_password);
+            guest::set_password(&data_dir, &password)?;
+            set_text(state.room_password, "");
+            *state.message.lock().unwrap() =
+                "Пароль комнаты сохранён. Участники могут выбрать свои ники.".into();
+        }
+        DISABLE_ROOM_PASSWORD if state.worker.is_none() => {
+            guest::disable(&data_dir)?;
+            set_text(state.room_password, "");
+            *state.message.lock().unwrap() =
+                "Вход по паролю комнаты отключён. Индивидуальные учётные записи доступны.".into();
+        }
+        COPY_INVITE => {
+            let address = read_text(state.invite_address)
+                .trim()
+                .parse()
+                .context("Введите IP:порт для участников, например 192.168.1.30:5000")?;
+            if state.worker.is_none() {
+                init_server(&data_dir)?;
+            }
+            let certificate = fs::read(data_dir.join("server-cert.der"))
+                .context("Чтение публичного сертификата")?;
+            let invite = voicechat_protocol::Invitation {
+                address,
+                certificate,
+            }
+            .format()
+            .context("Укажите фактический адрес подключения вместо 0.0.0.0")?;
+            voicechat_support::clipboard::copy(hwnd, &invite)
+                .context("Не удалось скопировать приглашение")?;
+            *state.message.lock().unwrap() = "Приглашение скопировано. Отправьте его участнику, а пароль комнаты передайте отдельно.".into();
+        }
         1 if state.worker.is_some() => {
             state.stop.store(true, Ordering::Relaxed);
             *state.message.lock().unwrap() = "Остановка...".into();
@@ -556,7 +656,18 @@ mod tests {
             assert_eq!(cert, fs::read(dir.join("server-cert.der")).unwrap());
             assert_eq!(read_users(&dir.join("users.toml")).unwrap().users.len(), 1);
             set_text(state.bind, "127.0.0.1:0");
-            for _ in 0..2 {
+            for room_only in [false, true] {
+                if room_only {
+                    fs::remove_file(dir.join("users.toml")).unwrap();
+                    set_text(state.room_password, "room-test-pass");
+                    action(hwnd, &mut state, SET_ROOM_PASSWORD).unwrap();
+                    assert!(read_text(state.room_password).is_empty());
+                    let hash = guest::read_password(&dir).unwrap().unwrap();
+                    assert!(!fs::read_to_string(dir.join("room.toml"))
+                        .unwrap()
+                        .contains("room-test-pass"));
+                    assert!(verify_password("room-test-pass", &hash).unwrap());
+                }
                 action(hwnd, &mut state, 1).unwrap();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 while !state.message.lock().unwrap().contains("UDP")
@@ -573,6 +684,8 @@ mod tests {
                 }
                 assert!(state.worker.is_none());
             }
+            action(hwnd, &mut state, DISABLE_ROOM_PASSWORD).unwrap();
+            assert!(guest::read_password(&dir).unwrap().is_none());
             DestroyWindow(hwnd);
             fs::remove_dir_all(dir).unwrap();
         }

@@ -5,7 +5,10 @@ use std::{
     future::Future,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        Arc,
+    },
 };
 
 use anyhow::{bail, Context, Result};
@@ -19,6 +22,7 @@ use rand_core::OsRng;
 use rcgen::generate_simple_self_signed;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::{
     sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore},
     time::{timeout, Duration},
@@ -28,6 +32,7 @@ use voicechat_protocol::{
     ClientControl, Participant, ServerControl, VoicePacket, PROTOCOL_VERSION, SESSION_REPLACED,
 };
 
+mod guest;
 #[cfg(windows)]
 mod gui;
 mod login;
@@ -125,14 +130,21 @@ struct ClientHandle {
     username: String,
     connection: quinn::Connection,
     session_takeover: bool,
+    guest_token: Option<[u8; 32]>,
 }
 
 const ROOM_CAPACITY: usize = 10;
 const PENDING_LOGINS: usize = 32;
 const SERVER_STOPPED: u32 = 0;
 
+struct LoginPolicy {
+    users: UserFile,
+    room_password: Option<String>,
+}
+
 struct Room {
     clients: Mutex<HashMap<u32, ClientHandle>>,
+    next_guest_id: AtomicU32,
     roster: watch::Sender<Vec<Participant>>,
 }
 
@@ -140,7 +152,20 @@ impl Room {
     fn new() -> Self {
         Self {
             clients: Mutex::new(HashMap::new()),
+            next_guest_id: AtomicU32::new(u32::MAX),
             roster: watch::channel(Vec::new()).0,
+        }
+    }
+
+    fn next_guest(&self, user_file: &UserFile, active: &HashMap<u32, ClientHandle>) -> Option<u32> {
+        loop {
+            let id = self
+                .next_guest_id
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_sub(1))
+                .ok()?;
+            if !active.contains_key(&id) && !user_file.users.iter().any(|user| user.id == id) {
+                return Some(id);
+            }
         }
     }
 
@@ -284,8 +309,9 @@ async fn run_server(
 ) -> Result<()> {
     let users = read_users(&args.users_file)
         .with_context(|| format!("loading users from {}", args.users_file.display()))?;
-    if users.users.is_empty() {
-        bail!("Нет пользователей. Добавьте хотя бы одного пользователя перед запуском сервера.");
+    let room_password = guest::read_password(&args.data_dir)?;
+    if users.users.is_empty() && room_password.is_none() {
+        bail!("Задайте пароль комнаты или добавьте хотя бы одну учётную запись.");
     }
 
     let cert = fs::read(args.data_dir.join("server-cert.der"))
@@ -305,13 +331,22 @@ async fn run_server(
         );
     }
     info!(address = %args.bind, "voice server listening");
-    serve(endpoint, Arc::new(users), login, shutdown).await;
+    serve(
+        endpoint,
+        Arc::new(LoginPolicy {
+            users,
+            room_password,
+        }),
+        login,
+        shutdown,
+    )
+    .await;
     Ok(())
 }
 
 async fn serve(
     endpoint: Endpoint,
-    users: Arc<UserFile>,
+    policy: Arc<LoginPolicy>,
     login: Arc<login::Login>,
     shutdown: impl Future<Output = ()>,
 ) {
@@ -328,9 +363,9 @@ async fn serve(
             incoming.refuse();
             continue;
         };
-        let (users, room, login) = (users.clone(), room.clone(), login.clone());
+        let (policy, room, login) = (policy.clone(), room.clone(), login.clone());
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(incoming, users, room, login, slot).await {
+            if let Err(error) = handle_connection(incoming, policy, room, login, slot).await {
                 tracing::debug!(%error, "connection closed before joining");
             }
         });
@@ -354,7 +389,7 @@ async fn reject(send: &mut quinn::SendStream, code: &str, message: &str) -> Resu
 
 async fn handle_connection(
     incoming: quinn::Incoming,
-    users: Arc<UserFile>,
+    policy: Arc<LoginPolicy>,
     room: Arc<Room>,
     login: Arc<login::Login>,
     pending_slot: OwnedSemaphorePermit,
@@ -371,6 +406,7 @@ async fn handle_connection(
         username,
         password,
         session_takeover,
+        resume_token,
     } = hello
     else {
         return send_control(&mut send, &ServerControl::Pong).await;
@@ -383,16 +419,33 @@ async fn handle_connection(
         )
         .await;
     }
-    let user = users.users.iter().find(|user| user.username == username);
+    let registered = policy
+        .users
+        .users
+        .iter()
+        .find(|user| user.username == username);
+    let normalized_nickname = username.to_lowercase();
+    let can_join_as_guest = registered.is_none()
+        && guest::valid_name(&username)
+        && !policy
+            .users
+            .users
+            .iter()
+            .any(|user| user.username.to_lowercase() == normalized_nickname);
+    let expected_hash = registered
+        .map(|user| user.password_hash.as_str())
+        .or_else(|| {
+            if can_join_as_guest {
+                policy.room_password.as_deref()
+            } else {
+                None
+            }
+        });
     let verdict = login
-        .verify(
-            connection.remote_address().ip(),
-            password,
-            user.map(|u| u.password_hash.as_str()),
-        )
+        .verify(connection.remote_address().ip(), password, expected_hash)
         .await?;
-    let user_id = match (verdict, user) {
-        (login::Verdict::Accepted, Some(user)) => user.id,
+    match (verdict, expected_hash) {
+        (login::Verdict::Accepted, Some(_)) => {}
         (login::Verdict::Throttled, _) => {
             return reject(
                 &mut send,
@@ -417,43 +470,70 @@ async fn handle_connection(
             )
             .await
         }
+    }
+    let new_token = if registered.is_none() {
+        Some(guest::new_token()?)
+    } else {
+        None
     };
     let connection_id = connection.stable_id();
     let admission = {
         let mut active = room.clients.lock().await;
-        match active.get(&user_id) {
-            // Legacy clients do not understand the replacement close code.
-            Some(old) if !old.session_takeover || !session_takeover => {
-                Err(("already_connected", "пользователь уже подключён"))
-            }
-            None if active.len() >= ROOM_CAPACITY => {
-                Err(("room_full", "В комнате уже 10 участников"))
-            }
-            _ => {
-                let old = active.insert(
-                    user_id,
-                    ClientHandle {
-                        username: username.clone(),
-                        connection: connection.clone(),
-                        session_takeover,
-                    },
-                );
-                room.publish(&active);
-                Ok(old)
-            }
+        let existing_id = registered.map(|user| user.id).or_else(|| {
+            active
+                .iter()
+                .find(|(_, client)| {
+                    client.guest_token.is_some()
+                        && client.username.to_lowercase() == normalized_nickname
+                })
+                .map(|(id, _)| *id)
+        });
+        let existing = existing_id.and_then(|id| active.get(&id));
+        let guest_token_matches = existing
+            .and_then(|client| client.guest_token)
+            .zip(resume_token)
+            .is_some_and(|(expected, supplied)| bool::from(expected.ct_eq(&supplied)));
+        if existing.is_some_and(|old| {
+            old.guest_token.is_some()
+                && (!old.session_takeover || !session_takeover || !guest_token_matches)
+        }) {
+            Err(("nickname_taken", "Этот ник уже занят. Придумайте другой."))
+        } else if existing.is_some_and(|old| !old.session_takeover || !session_takeover) {
+            Err(("already_connected", "пользователь уже подключён"))
+        } else if existing.is_none() && active.len() >= ROOM_CAPACITY {
+            Err(("room_full", "В комнате уже 10 участников"))
+        } else if let Some(user_id) =
+            existing_id.or_else(|| room.next_guest(&policy.users, &active))
+        {
+            let token = existing.and_then(|client| client.guest_token).or(new_token);
+            let old = active.insert(
+                user_id,
+                ClientHandle {
+                    username: username.clone(),
+                    connection: connection.clone(),
+                    session_takeover,
+                    guest_token: token,
+                },
+            );
+            room.publish(&active);
+            Ok((user_id, token, old))
+        } else {
+            Err(("room_full", "Сервер исчерпал идентификаторы участников"))
         }
     };
-    match admission {
-        Ok(Some(old)) => old
-            .connection
-            .close(SESSION_REPLACED.into(), b"session replaced"),
-        Ok(None) => {}
+    let (user_id, token, old) = match admission {
+        Ok(result) => result,
         Err((code, message)) => return reject(&mut send, code, message).await,
+    };
+    if let Some(old) = old {
+        old.connection
+            .close(SESSION_REPLACED.into(), b"session replaced");
     }
     let welcome = ServerControl::Welcome {
         protocol: PROTOCOL_VERSION,
         user_id,
         username: username.clone(),
+        resume_token: token,
     };
     let admitted = timeout(Duration::from_secs(3), send_control(&mut send, &welcome)).await;
     drop(pending_slot);
@@ -569,7 +649,7 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn relay_replaces_session_and_shutdown_notifies_clients() -> Result<()> {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::time::timeout(Duration::from_secs(45), async {
             let cert = generate_simple_self_signed(vec!["voicechat".into()])?;
             let config = ServerConfig::with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -601,7 +681,7 @@ mod tests {
             let (stop, stopped) = tokio::sync::oneshot::channel();
             let accept = tokio::spawn(serve(
                 server.clone(),
-                Arc::new(users),
+                Arc::new(LoginPolicy { users, room_password: Some(hash_password("guest-room-password")?) }),
                 Arc::new(login::Login::new()?),
                 async {
                     let _ = stopped.await;
@@ -613,11 +693,11 @@ mod tests {
             endpoint.set_default_client_config(quinn::ClientConfig::with_root_certificates(
                 Arc::new(roots),
             )?);
-            async fn connect(endpoint: &Endpoint, address: SocketAddr, name: &str, password: &str) -> Result<(quinn::Connection, ServerControl)> {
+            async fn connect(endpoint: &Endpoint, address: SocketAddr, name: &str, password: &str, token: Option<[u8; 32]>) -> Result<(quinn::Connection, ServerControl)> {
                 let conn = endpoint.connect(address, "voicechat")?.await?;
                 let (mut send, mut recv) = conn.open_bi().await?;
                 send.write_all(&ClientControl::Hello { protocol: PROTOCOL_VERSION, username: name.into(),
-                    password: password.into(), session_takeover: true }.to_line()?).await?;
+                    password: password.into(), session_takeover: true, resume_token: token }.to_line()?).await?;
                 send.finish()?;
                 let reply = serde_json::from_slice(&recv.read_to_end(4096).await?)?;
                 Ok((conn,reply))
@@ -625,7 +705,7 @@ mod tests {
             let address = server.local_addr()?;
             let mut connections = Vec::new();
             for name in ["alice", "bob", "charlie"] {
-                let (conn, reply) = connect(&endpoint, address, name, "test").await?;
+                let (conn, reply) = connect(&endpoint, address, name, "test", None).await?;
                 assert!(matches!(reply, ServerControl::Welcome { .. }));
                 connections.push(conn);
             }
@@ -669,7 +749,7 @@ mod tests {
             }
             heard.sort();
             assert_eq!(heard, vec![1, 2]);
-            let (replacement, reply) = connect(&endpoint, address, "bob", "test").await?;
+            let (replacement, reply) = connect(&endpoint, address, "bob", "test", None).await?;
             assert!(matches!(reply, ServerControl::Welcome { user_id: 2, .. }));
             let old_close = timeout(Duration::from_secs(1), connections[1].closed()).await?;
             assert!(matches!(old_close, quinn::ConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == u64::from(SESSION_REPLACED)));
@@ -681,11 +761,29 @@ mod tests {
             assert_eq!(frame.sequence, 0);
             replacement.close(0u32.into(), b"test");
             wait_roster(&connections[0], &["alice", "charlie"]).await?;
-            for name in ["unknown", "alice", "alice", "unknown"] {
-                let (_, reply) = connect(&endpoint, address, name, "wrong").await?;
+            let (guest, response) = connect(&endpoint, address, "Scout", "guest-room-password", None).await?;
+            let ServerControl::Welcome { user_id, resume_token: Some(token), .. } = response else {
+                panic!("a new guest must receive their own session token");
+            };
+            let (_, duplicate) = connect(&endpoint, address, "scout", "guest-room-password", None).await?;
+            assert!(matches!(duplicate, ServerControl::Error { code, .. } if code == "nickname_taken"));
+            let (_, invalid) = connect(&endpoint, address, "Scout", "guest-room-password", Some([0; 32])).await?;
+            assert!(matches!(invalid, ServerControl::Error { code, .. } if code == "nickname_taken"));
+            assert!(guest.close_reason().is_none());
+            let (resumed, response) = connect(&endpoint, address, "Scout", "guest-room-password", Some(token)).await?;
+            assert!(matches!(response, ServerControl::Welcome { user_id: id, resume_token: Some(resume_token), .. }
+                if id == user_id && resume_token == token));
+            let old_close = timeout(Duration::from_secs(1), guest.closed()).await?;
+            assert!(matches!(old_close, quinn::ConnectionError::ApplicationClosed(close)
+                if close.error_code.into_inner() == u64::from(SESSION_REPLACED)));
+            let (_, reserved) = connect(&endpoint, address, "ALICE", "guest-room-password", None).await?;
+            assert!(matches!(reserved, ServerControl::Error { code, .. } if code == "unauthorized"));
+            resumed.close(0u32.into(), b"test");
+            for name in ["unknown", "alice", "unknown"] {
+                let (_, reply) = connect(&endpoint, address, name, "wrong", None).await?;
                 assert!(matches!(reply, ServerControl::Error { code, .. } if code == "unauthorized"));
             }
-            let (_, reply) = connect(&endpoint, address, "alice", "test").await?;
+            let (_, reply) = connect(&endpoint, address, "alice", "test", None).await?;
             assert!(matches!(reply, ServerControl::Error { code, .. } if code == "login_throttled"));
             let _ = stop.send(());
             let stopped = timeout(Duration::from_secs(1), connections[0].closed()).await?;

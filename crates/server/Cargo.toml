@@ -10,6 +10,7 @@ argon2.workspace = true
 clap.workspace = true
 quinn.workspace = true
 rand_core.workspace = true
+subtle = "2.6"
 rcgen.workspace = true
 rpassword.workspace = true
 serde.workspace = true

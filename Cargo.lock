@@ -1870,7 +1870,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voicechat-audio"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "cpal",
  "nnnoiseless",
@@ -1882,13 +1882,14 @@ dependencies = [
 
 [[package]]
 name = "voicechat-client"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "clap",
  "cpal",
  "quinn",
  "rcgen",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -1903,8 +1904,9 @@ dependencies = [
 
 [[package]]
 name = "voicechat-protocol"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
+ "base64",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1912,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "voicechat-server"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1924,6 +1926,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "toml",
  "tracing",
@@ -1935,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "voicechat-support"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "tracing",
  "tracing-subscriber",

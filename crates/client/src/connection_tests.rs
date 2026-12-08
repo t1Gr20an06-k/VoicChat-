@@ -53,6 +53,7 @@ async fn exercise(error_reply: bool, wrong_certificate: bool) -> Result<()> {
                     protocol: PROTOCOL_VERSION,
                     user_id: 1,
                     username: "test".into(),
+                    resume_token: None,
                 }
             };
             send.write_all(&response.to_line()?).await?;

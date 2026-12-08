@@ -18,6 +18,8 @@ use voicechat_protocol::{ClientControl, ServerControl, VoicePacket, PROTOCOL_VER
 mod connection_tests;
 #[cfg(windows)]
 mod gui;
+#[cfg(windows)]
+mod invite;
 mod mixer;
 mod reconnect;
 mod session;
@@ -255,6 +257,7 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
         username: args.username.clone().context("укажите --username")?,
         password: args.password.clone().context("укажите --password")?,
         session_takeover: true,
+        resume_token: *session.resume_token.lock().unwrap(),
     };
     send.write_all(&hello.to_line()?)
         .await
@@ -271,12 +274,13 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
             protocol,
             user_id,
             username,
-            ..
+            resume_token,
         } => {
             anyhow::ensure!(
                 protocol == PROTOCOL_VERSION,
                 "Несовместимая версия протокола сервера"
             );
+            *session.resume_token.lock().unwrap() = resume_token;
             println!("Подключено: {} (id {})", username, user_id);
             user_id
         }

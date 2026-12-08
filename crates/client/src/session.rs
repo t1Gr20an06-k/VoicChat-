@@ -13,6 +13,7 @@ pub struct Session {
     pub ptt_key: AtomicI32,
     pub noise_reduction: AtomicBool,
     pub view: Mutex<View>,
+    pub resume_token: Mutex<Option<[u8; 32]>>,
 }
 
 #[derive(Default)]

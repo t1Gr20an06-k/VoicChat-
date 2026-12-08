@@ -8,6 +8,8 @@ use std::{
 const LIMIT: u64 = 1024 * 1024;
 
 #[cfg(windows)]
+pub mod clipboard;
+#[cfg(windows)]
 pub mod dpi;
 #[cfg(windows)]
 pub mod theme;

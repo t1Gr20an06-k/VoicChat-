@@ -26,6 +26,7 @@ const LOGS: usize = 8;
 const NOISE_REDUCTION: usize = 9;
 const THEME_SELECTOR: usize = 10;
 const PTT_KEY: usize = 11;
+const PASTE_INVITE: usize = 12;
 
 struct State {
     theme: Theme,
@@ -182,7 +183,10 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
     let mut fields = Vec::new();
     for (index, (label, value)) in [
         ("Сервер IP:порт", args.server.to_string()),
-        ("Пользователь", args.username.clone().unwrap_or_default()),
+        (
+            "Ваш ник или логин",
+            args.username.clone().unwrap_or_default(),
+        ),
         ("Пароль", args.password.clone().unwrap_or_default()),
         (
             "Сертификат .der",
@@ -202,10 +206,27 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
                 | WS_TABSTOP
                 | ES_AUTOHSCROLL as u32
                 | if index == 2 { ES_PASSWORD as u32 } else { 0 },
-            (150, y, if index == 3 { 330 } else { 430 }, 26),
+            (
+                150,
+                y,
+                match index {
+                    0 => 236,
+                    3 => 330,
+                    _ => 430,
+                },
+                26,
+            ),
             0,
         )?);
     }
+    control(
+        hwnd,
+        "BUTTON",
+        "Вставить приглашение",
+        WS_TABSTOP,
+        (396, 18, 184, 26),
+        PASTE_INVITE,
+    )?;
     control(
         hwnd,
         "BUTTON",
@@ -434,7 +455,7 @@ unsafe fn connect(state: &mut State) -> Result<()> {
     };
     anyhow::ensure!(
         !args.username.as_ref().unwrap().is_empty() && !args.password.as_ref().unwrap().is_empty(),
-        "Введите пользователя и пароль"
+        "Введите свой ник или логин и пароль от администратора"
     );
     if !cfg!(test) {
         crate::settings::save(&args).context("Cannot save client settings")?;
@@ -635,6 +656,25 @@ unsafe extern "system" fn window_proc(
             WM_COMMAND if wparam >> 16 == BN_CLICKED as usize => {
                 let state = &mut *ptr;
                 match wparam & 0xffff {
+                    PASTE_INVITE if state.worker.is_none() => {
+                        let result = voicechat_support::clipboard::paste(hwnd)
+                            .context("Не удалось прочитать буфер обмена")
+                            .and_then(|text| crate::invite::import(&text));
+                        match result {
+                            Ok((address, certificate)) => {
+                                set_text(state.fields[0], &address.to_string());
+                                set_text(state.fields[3], &certificate.to_string_lossy());
+                                set_text(state.fields[2], "");
+                                state.session.status("Приглашение принято. Придумайте ник и введите пароль от администратора.");
+                                windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(
+                                    state.fields[1],
+                                );
+                            }
+                            Err(error) => state
+                                .session
+                                .status(format!("Ошибка приглашения: {error:#}")),
+                        }
+                    }
                     LOGS => {
                         if let Err(error) = voicechat_support::open_logs() {
                             tracing::error!(%error, "cannot open logs");
