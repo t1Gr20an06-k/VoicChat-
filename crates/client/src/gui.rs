@@ -1,5 +1,5 @@
 #![cfg(windows)]
-use crate::{session::Session, Args};
+use crate::{session::Session, Args, PttKey};
 use anyhow::{Context, Result};
 use std::{
     ffi::c_void,
@@ -8,7 +8,7 @@ use std::{
     sync::{atomic::Ordering, Arc},
     thread::JoinHandle,
 };
-use voicechat_support::theme::Theme;
+use voicechat_support::{dpi::Layout, theme::Theme};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT, HBRUSH},
@@ -25,13 +25,16 @@ const AUDIO_TEST: usize = 7;
 const LOGS: usize = 8;
 const NOISE_REDUCTION: usize = 9;
 const THEME_SELECTOR: usize = 10;
+const PTT_KEY: usize = 11;
 
 struct State {
     theme: Theme,
+    layout: Layout,
     fields: Vec<HWND>,
     button: HWND,
     mute: HWND,
     ptt: HWND,
+    ptt_key: HWND,
     noise_reduction: HWND,
     status: HWND,
     people: HWND,
@@ -100,6 +103,7 @@ fn run_inner(args: Args) -> Result<()> {
         };
         let state = Box::into_raw(Box::new(state));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+        (*state).layout.apply_current(hwnd);
         (*state).theme.apply(hwnd);
         SetTimer(hwnd, 1, 200, None);
         ShowWindow(hwnd, SW_SHOW);
@@ -112,14 +116,17 @@ fn run_inner(args: Args) -> Result<()> {
             if result == 0 {
                 break;
             }
-            // Space is the global PTT key while connected; do not also let it
-            // activate the focused Disconnect button or toggle a checkbox.
+            // While PTT is active, avoid dispatching its key as a UI shortcut too.
             let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
             if !state.is_null()
                 && (*state).worker.is_some()
                 && !(*state).testing_audio
-                && matches!(message.message, WM_KEYDOWN | WM_KEYUP | WM_CHAR)
-                && message.wParam == 0x20
+                && (&(*state).session).ptt.load(Ordering::Relaxed)
+                && matches!(
+                    message.message,
+                    WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
+                )
+                && message.wParam == (&(*state).session).ptt_key.load(Ordering::Relaxed) as usize
             {
                 continue;
             }
@@ -254,7 +261,7 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
     let ptt = control(
         hwnd,
         "BUTTON",
-        "Говорить по пробелу (PTT)",
+        "Говорить по клавише (PTT)",
         WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         (190, 242, 200, 26),
         PTT,
@@ -300,6 +307,25 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
         LOGS,
     )?;
     control(hwnd, "STATIC", "Участники", 0, (16, 326, 150, 24), 0)?;
+    control(hwnd, "STATIC", "Клавиша PTT", 0, (174, 326, 100, 22), 0)?;
+    let ptt_key = control(
+        hwnd,
+        "COMBOBOX",
+        "",
+        WS_TABSTOP | (CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS) as u32,
+        (274, 318, 105, 176),
+        PTT_KEY,
+    )?;
+    for (_, label) in PttKey::CHOICES {
+        SendMessageW(ptt_key, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+    }
+    SendMessageW(ptt_key, CB_SETITEMHEIGHT, usize::MAX, 20);
+    SendMessageW(ptt_key, CB_SETITEMHEIGHT, 0, 20);
+    let index = PttKey::CHOICES
+        .iter()
+        .position(|(key, _)| *key == args.ptt_key)
+        .unwrap_or(0);
+    SendMessageW(ptt_key, CB_SETCURSEL, index, 0);
     control(hwnd, "STATIC", "Тема", 0, (390, 326, 55, 22), 0)?;
     let theme_selector = control(
         hwnd,
@@ -352,10 +378,12 @@ unsafe fn create(hwnd: HWND, args: &Args) -> Result<State> {
     )?;
     Ok(State {
         theme,
+        layout: Layout::capture(hwnd, 600, 610),
         fields,
         button,
         mute,
         ptt,
+        ptt_key,
         noise_reduction,
         status,
         people,
@@ -398,6 +426,7 @@ unsafe fn connect(state: &mut State) -> Result<()> {
         output_device: selected(state.fields[5], &state.outputs),
         mute: checked(state.mute),
         push_to_talk: checked(state.ptt),
+        ptt_key: selected_ptt_key(state.ptt_key),
         no_audio: state.no_audio,
         gui: false,
         audio_test: false,
@@ -413,6 +442,7 @@ unsafe fn connect(state: &mut State) -> Result<()> {
     let session = Arc::new(Session::default());
     session.mute.store(args.mute, Ordering::Relaxed);
     session.ptt.store(args.push_to_talk, Ordering::Relaxed);
+    session.ptt_key.store(args.ptt_key.vk(), Ordering::Relaxed);
     session
         .noise_reduction
         .store(args.noise_reduction, Ordering::Relaxed);
@@ -557,6 +587,21 @@ unsafe extern "system" fn window_proc(
             return result;
         }
         match message {
+            WM_DPICHANGED if lparam != 0 => {
+                let suggested = *(lparam as *const windows_sys::Win32::Foundation::RECT);
+                (*ptr)
+                    .layout
+                    .apply(hwnd, (wparam & 0xffff) as u32, suggested);
+                return 0;
+            }
+            WM_COMMAND if wparam & 0xffff == PTT_KEY && wparam >> 16 == CBN_SELCHANGE as usize => {
+                let state = &*ptr;
+                state
+                    .session
+                    .ptt_key
+                    .store(selected_ptt_key(state.ptt_key).vk(), Ordering::Relaxed);
+                return 0;
+            }
             WM_COMMAND
                 if wparam & 0xffff == THEME_SELECTOR && wparam >> 16 == CBN_SELCHANGE as usize =>
             {
@@ -684,6 +729,13 @@ unsafe extern "system" fn window_proc(
 }
 unsafe fn checked(hwnd: HWND) -> bool {
     SendMessageW(hwnd, BM_GETCHECK, 0, 0) == 1
+}
+unsafe fn selected_ptt_key(hwnd: HWND) -> PttKey {
+    let index = SendMessageW(hwnd, CB_GETCURSEL, 0, 0);
+    PttKey::CHOICES
+        .get(index as usize)
+        .map(|(key, _)| *key)
+        .unwrap_or_default()
 }
 unsafe fn read_text(hwnd: HWND) -> String {
     let mut text = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];

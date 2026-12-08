@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     thread::JoinHandle,
 };
-use voicechat_support::theme::Theme;
+use voicechat_support::{dpi::Layout, theme::Theme};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -20,6 +20,7 @@ const THEME_SELECTOR: usize = 7;
 
 struct State {
     theme: Theme,
+    layout: Layout,
     folder: HWND,
     bind: HWND,
     username: HWND,
@@ -29,6 +30,7 @@ struct State {
     toggle: HWND,
     edits: Vec<HWND>,
     worker: Option<JoinHandle<Result<()>>>,
+    closing: bool,
     stop: Arc<AtomicBool>,
     message: Arc<std::sync::Mutex<String>>,
 }
@@ -80,6 +82,7 @@ fn run_inner() -> Result<()> {
         let state = create(hwnd)?;
         let state = Box::into_raw(Box::new(state));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+        (*state).layout.apply_current(hwnd);
         (*state).theme.apply(hwnd);
         SetTimer(hwnd, 1, 200, None);
         ShowWindow(hwnd, SW_SHOW);
@@ -256,6 +259,7 @@ unsafe fn create(hwnd: HWND) -> Result<State> {
     )?;
     let state = State {
         theme,
+        layout: Layout::capture(hwnd, 662, 552),
         folder,
         bind,
         username,
@@ -265,6 +269,7 @@ unsafe fn create(hwnd: HWND) -> Result<State> {
         toggle,
         edits: vec![folder, bind, username, password, add, remove],
         worker: None,
+        closing: false,
         stop: Arc::new(AtomicBool::new(false)),
         message: Arc::new(std::sync::Mutex::new("Готово".into())),
     };
@@ -310,14 +315,21 @@ unsafe fn action(hwnd: HWND, state: &mut State, id: usize) -> Result<()> {
             let stop = state.stop.clone();
             let message = state.message.clone();
             *message.lock().unwrap() = "Запуск...".into();
-            state.worker = Some(std::thread::Builder::new().name("voice-server".into()).spawn(move || {
-                tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
-                    tokio::select! {
-                        result = run_server(args, Some(message)) => result,
-                        _ = async { while !stop.load(Ordering::Relaxed) { tokio::time::sleep(std::time::Duration::from_millis(50)).await; } } => Ok(()),
-                    }
-                })
-            })?);
+            state.worker = Some(
+                std::thread::Builder::new()
+                    .name("voice-server".into())
+                    .spawn(move || {
+                        tokio::runtime::Builder::new_multi_thread()
+                            .worker_threads(2)
+                            .enable_all()
+                            .build()?
+                            .block_on(run_server(args, Some(message), async {
+                                while !stop.load(Ordering::Relaxed) {
+                                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                }
+                            }))
+                    })?,
+            );
             for &h in &state.edits {
                 EnableWindow(h, 0);
             }
@@ -442,6 +454,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             return result;
         }
         match msg {
+            WM_DPICHANGED if l != 0 => {
+                let suggested = *(l as *const windows_sys::Win32::Foundation::RECT);
+                (*ptr).layout.apply(hwnd, (w & 0xffff) as u32, suggested);
+                return 0;
+            }
+            WM_CLOSE if (*ptr).worker.is_some() => {
+                let state = &mut *ptr;
+                state.closing = true;
+                state.stop.store(true, Ordering::Relaxed);
+                *state.message.lock().unwrap() = "Остановка сервера...".into();
+                EnableWindow(state.toggle, 0);
+                return 0;
+            }
             WM_COMMAND if w & 0xffff == THEME_SELECTOR && w >> 16 == CBN_SELCHANGE as usize => {
                 if let Err(error) = (*ptr).theme.change(l as HWND) {
                     tracing::warn!(%error, "could not save server theme");
@@ -458,6 +483,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             WM_TIMER => {
                 refresh(&mut *ptr);
+                if (*ptr).closing && (*ptr).worker.is_none() {
+                    DestroyWindow(hwnd);
+                }
                 return 0;
             }
             _ => {}

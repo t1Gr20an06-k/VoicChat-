@@ -6,13 +6,13 @@ $root = (Resolve-Path "$PSScriptRoot\..").Path
 $registryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{F1D39875-2203-4D21-9D10-1D6AD90733EA}_is1'
 $destination = Join-Path $root 'target\install-smoke'
 if (Test-Path -LiteralPath $destination) { throw 'Test destination already exists; choose a clean workspace.' }
-$installer = Join-Path $root 'target\dist\VoicChat-Setup-0.3.2-windows-x64.exe'
+$installer = Join-Path $root 'target\dist\VoicChat-Setup-0.3.3-windows-x64.exe'
 if (Test-Path -LiteralPath $registryKey) {
     $registryKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{0CD1F255-B266-48E4-B76B-2F3746601C2A}_is1'
     if (Test-Path -LiteralPath $registryKey) { throw 'A previous test installation is still registered.' }
     & $InnoCompiler /Q /DSmokeTest (Join-Path $root 'packaging\voicechat.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Could not build the isolated test installer' }
-    $installer = Join-Path $root 'target\dist\VoicChat-Smoke-0.3.2-windows-x64.exe'
+    $installer = Join-Path $root 'target\dist\VoicChat-Smoke-0.3.3-windows-x64.exe'
 }
 $install = Start-Process -FilePath $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',"/DIR=$destination" -WindowStyle Hidden -PassThru -Wait
 if ($install.ExitCode -ne 0) { throw "Install failed: $($install.ExitCode)" }
@@ -28,6 +28,8 @@ public static class VoiceSmoke {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int size);
     [DllImport("user32.dll", EntryPoint="GetWindowLongPtrW")] static extern IntPtr GetWindowLongPtr(IntPtr hwnd, int index);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr hwnd, int id);
+    [DllImport("user32.dll")] static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern bool AreDpiAwarenessContextsEqual(IntPtr a, IntPtr b);
     [DllImport("user32.dll", EntryPoint="SendMessageW")] public static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
     public static IntPtr Find(uint process) {
@@ -46,6 +48,7 @@ public static class VoiceSmoke {
         return count;
     }
     public static bool Ready(IntPtr hwnd) { return hwnd != IntPtr.Zero && GetWindowLongPtr(hwnd,-21) != IntPtr.Zero && Children(hwnd) >= 10; }
+    public static bool IsPerMonitorV2(IntPtr hwnd) { return AreDpiAwarenessContextsEqual(GetWindowDpiAwarenessContext(hwnd), new IntPtr(-4)); }
 }
 '@
 try {
@@ -81,6 +84,7 @@ try {
             } while (-not [VoiceSmoke]::Ready($window) -and -not $process.HasExited -and [DateTime]::UtcNow -lt $deadline)
             if ($window -eq [IntPtr]::Zero) { throw "$name did not open a window" }
             if (-not [VoiceSmoke]::Ready($window)) { throw "$name controls did not initialize" }
+            if (-not [VoiceSmoke]::IsPerMonitorV2($window)) { throw "$name did not load the PerMonitorV2 manifest" }
             $themeId = if ($role -eq 'client') { 10 } else { 7 }
             $selector = [VoiceSmoke]::GetDlgItem($window, $themeId)
             if ($selector -eq [IntPtr]::Zero) { throw "$name theme selector is missing" }

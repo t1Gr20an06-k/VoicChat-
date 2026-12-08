@@ -2,6 +2,7 @@
 use std::{
     collections::HashMap,
     fs,
+    future::Future,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,19 +13,24 @@ use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
 };
-use bytes::Bytes;
 use clap::{Args, Parser, Subcommand};
 use quinn::{Endpoint, ServerConfig};
 use rand_core::OsRng;
 use rcgen::generate_simple_self_signed;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Mutex;
-use tracing::{info, warn};
-use voicechat_protocol::{ClientControl, ServerControl, VoicePacket, PROTOCOL_VERSION};
+use tokio::{
+    sync::{watch, Mutex, OwnedSemaphorePermit, Semaphore},
+    time::{timeout, Duration},
+};
+use tracing::info;
+use voicechat_protocol::{
+    ClientControl, Participant, ServerControl, VoicePacket, PROTOCOL_VERSION, SESSION_REPLACED,
+};
 
 #[cfg(windows)]
 mod gui;
+mod login;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -118,9 +124,40 @@ struct UserFile {
 struct ClientHandle {
     username: String,
     connection: quinn::Connection,
+    session_takeover: bool,
 }
 
-type Clients = Arc<Mutex<HashMap<u32, ClientHandle>>>;
+const ROOM_CAPACITY: usize = 10;
+const PENDING_LOGINS: usize = 32;
+const SERVER_STOPPED: u32 = 0;
+
+struct Room {
+    clients: Mutex<HashMap<u32, ClientHandle>>,
+    roster: watch::Sender<Vec<Participant>>,
+}
+
+impl Room {
+    fn new() -> Self {
+        Self {
+            clients: Mutex::new(HashMap::new()),
+            roster: watch::channel(Vec::new()).0,
+        }
+    }
+
+    // Call while holding the room lock so snapshots are published in mutation order.
+    fn publish(&self, clients: &HashMap<u32, ClientHandle>) {
+        let mut users: Vec<_> = clients
+            .iter()
+            .map(|(id, client)| Participant {
+                id: *id,
+                username: client.username.clone(),
+                session_id: client.connection.stable_id() as u64,
+            })
+            .collect();
+        users.sort_by(|a, b| a.username.cmp(&b.username));
+        self.roster.send_replace(users);
+    }
+}
 
 fn main() -> Result<()> {
     #[cfg(windows)]
@@ -154,7 +191,9 @@ fn main() -> Result<()> {
             .worker_threads(2)
             .enable_all()
             .build()?
-            .block_on(run_server(args, None)),
+            .block_on(run_server(args, None, async {
+                let _ = tokio::signal::ctrl_c().await;
+            })),
     }
 }
 
@@ -238,7 +277,11 @@ fn manage_user(command: UserCommand) -> Result<()> {
     Ok(())
 }
 
-async fn run_server(args: RunArgs, status: Option<Arc<std::sync::Mutex<String>>>) -> Result<()> {
+async fn run_server(
+    args: RunArgs,
+    status: Option<Arc<std::sync::Mutex<String>>>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
     let users = read_users(&args.users_file)
         .with_context(|| format!("loading users from {}", args.users_file.display()))?;
     if users.users.is_empty() {
@@ -253,6 +296,7 @@ async fn run_server(args: RunArgs, status: Option<Arc<std::sync::Mutex<String>>>
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key));
     let server_config = ServerConfig::with_single_cert(cert_chain, private_key)
         .context("creating QUIC server configuration")?;
+    let login = Arc::new(login::Login::new()?);
     let endpoint = Endpoint::server(server_config, args.bind).context("binding QUIC endpoint")?;
     if let Some(status) = status {
         *status.lock().unwrap() = format!(
@@ -260,187 +304,222 @@ async fn run_server(args: RunArgs, status: Option<Arc<std::sync::Mutex<String>>>
             endpoint.local_addr()?
         );
     }
-    let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
     info!(address = %args.bind, "voice server listening");
+    serve(endpoint, Arc::new(users), login, shutdown).await;
+    Ok(())
+}
 
-    while let Some(connecting) = endpoint.accept().await {
-        let users = users.clone();
-        let clients = clients.clone();
+async fn serve(
+    endpoint: Endpoint,
+    users: Arc<UserFile>,
+    login: Arc<login::Login>,
+    shutdown: impl Future<Output = ()>,
+) {
+    let room = Arc::new(Room::new());
+    let pending = Arc::new(Semaphore::new(PENDING_LOGINS));
+    tokio::pin!(shutdown);
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            incoming = endpoint.accept() => match incoming { Some(i) => i, None => break },
+        };
+        let Ok(slot) = pending.clone().try_acquire_owned() else {
+            incoming.refuse();
+            continue;
+        };
+        let (users, room, login) = (users.clone(), room.clone(), login.clone());
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(connecting, users, clients).await {
-                warn!(%error, "connection closed with error");
+            if let Err(error) = handle_connection(incoming, users, room, login, slot).await {
+                tracing::debug!(%error, "connection closed before joining");
             }
         });
     }
+    endpoint.close(SERVER_STOPPED.into(), b"server stopped");
+    let _ = timeout(Duration::from_secs(3), endpoint.wait_idle()).await;
+}
+
+async fn reject(send: &mut quinn::SendStream, code: &str, message: &str) -> Result<()> {
+    send_control(
+        send,
+        &ServerControl::Error {
+            code: code.into(),
+            message: message.into(),
+        },
+    )
+    .await?;
+    let _ = timeout(Duration::from_secs(2), send.stopped()).await;
     Ok(())
 }
 
 async fn handle_connection(
-    connecting: quinn::Incoming,
-    users: UserFile,
-    clients: Clients,
+    incoming: quinn::Incoming,
+    users: Arc<UserFile>,
+    room: Arc<Room>,
+    login: Arc<login::Login>,
+    pending_slot: OwnedSemaphorePermit,
 ) -> Result<()> {
-    let timeout = std::time::Duration::from_secs(10);
-    let connection = tokio::time::timeout(timeout, connecting)
-        .await?
-        .context("accepting QUIC connection")?;
-    let (mut send, mut recv) = tokio::time::timeout(timeout, connection.accept_bi())
-        .await?
-        .context("accepting control stream")?;
-    let data = tokio::time::timeout(timeout, recv.read_to_end(4096)).await??;
-    let hello: ClientControl = serde_json::from_slice(&data).context("decoding hello")?;
-    let (username, user_id) = match hello {
-        ClientControl::Hello {
-            protocol,
-            username,
-            password,
-        } => {
-            if protocol != PROTOCOL_VERSION {
-                send_control(
-                    &mut send,
-                    &ServerControl::Error {
-                        code: "protocol_mismatch".into(),
-                        message: format!("поддерживается протокол {}", PROTOCOL_VERSION),
-                    },
-                )
-                .await?;
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-                return Ok(());
-            }
-            let user = match users.users.iter().find(|user| user.username == username) {
-                Some(user) => user,
-                None => {
-                    send_control(
-                        &mut send,
-                        &ServerControl::Error {
-                            code: "unauthorized".into(),
-                            message: "неверное имя пользователя или пароль".into(),
-                        },
-                    )
-                    .await?;
-                    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped())
-                        .await;
-                    return Ok(());
-                }
-            };
-            let hash = user.password_hash.clone();
-            if !tokio::task::spawn_blocking(move || verify_password(&password, &hash)).await?? {
-                send_control(
-                    &mut send,
-                    &ServerControl::Error {
-                        code: "unauthorized".into(),
-                        message: "неверное имя пользователя или пароль".into(),
-                    },
-                )
-                .await?;
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-                return Ok(());
-            }
-            (user.username.clone(), user.id)
-        }
-        ClientControl::Ping => {
-            send_control(&mut send, &ServerControl::Pong).await?;
-            return Ok(());
-        }
+    let connection = timeout(Duration::from_secs(10), incoming).await??;
+    let (mut send, hello) = timeout(Duration::from_secs(10), async {
+        let (send, mut recv) = connection.accept_bi().await?;
+        let data = recv.read_to_end(4096).await?;
+        Ok::<_, anyhow::Error>((send, serde_json::from_slice::<ClientControl>(&data)?))
+    })
+    .await??;
+    let ClientControl::Hello {
+        protocol,
+        username,
+        password,
+        session_takeover,
+    } = hello
+    else {
+        return send_control(&mut send, &ServerControl::Pong).await;
     };
-
-    {
-        let mut active = clients.lock().await;
-        if active.len() >= 10 {
-            send_control(
-                &mut send,
-                &ServerControl::Error {
-                    code: "room_full".into(),
-                    message: "В комнате уже 10 участников".into(),
-                },
-            )
-            .await?;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-            return Ok(());
-        }
-        if active.contains_key(&user_id) {
-            send_control(
-                &mut send,
-                &ServerControl::Error {
-                    code: "already_connected".into(),
-                    message: "пользователь уже подключён".into(),
-                },
-            )
-            .await?;
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), send.stopped()).await;
-            return Ok(());
-        }
-        send_control(
+    if protocol != PROTOCOL_VERSION {
+        return reject(
             &mut send,
-            &ServerControl::Welcome {
-                protocol: PROTOCOL_VERSION,
-                user_id,
-                username: username.clone(),
-            },
+            "protocol_mismatch",
+            &format!("поддерживается протокол {PROTOCOL_VERSION}"),
+        )
+        .await;
+    }
+    let user = users.users.iter().find(|user| user.username == username);
+    let verdict = login
+        .verify(
+            connection.remote_address().ip(),
+            password,
+            user.map(|u| u.password_hash.as_str()),
         )
         .await?;
-        active.insert(
-            user_id,
-            ClientHandle {
-                username: username.clone(),
-                connection: connection.clone(),
-            },
-        );
-    }
-
-    info!(user = %username, id = user_id, "user connected");
-    let roster_connection = connection.clone();
-    let roster_clients = clients.clone();
-    let roster = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tick.tick().await;
-            let mut users: Vec<_> = roster_clients
-                .lock()
-                .await
-                .iter()
-                .map(|(id, client)| voicechat_protocol::Participant {
-                    id: *id,
-                    username: client.username.clone(),
-                    session_id: client.connection.stable_id() as u64,
-                })
-                .collect();
-            users.sort_by(|a, b| a.username.cmp(&b.username));
-            let names = users.iter().map(|p| p.username.clone()).collect();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                let mut stream = roster_connection.open_uni().await?;
-                send_control(&mut stream, &ServerControl::Participants { names, users }).await
-            })
-            .await;
-            if !matches!(result, Ok(Ok(()))) {
-                break;
+    let user_id = match (verdict, user) {
+        (login::Verdict::Accepted, Some(user)) => user.id,
+        (login::Verdict::Throttled, _) => {
+            return reject(
+                &mut send,
+                "login_throttled",
+                "Слишком много попыток входа. Подождите 30 секунд.",
+            )
+            .await
+        }
+        (login::Verdict::Busy, _) => {
+            return reject(
+                &mut send,
+                "server_busy",
+                "Сервер проверяет другие подключения. Повторите попытку.",
+            )
+            .await
+        }
+        _ => {
+            return reject(
+                &mut send,
+                "unauthorized",
+                "неверное имя пользователя или пароль",
+            )
+            .await
+        }
+    };
+    let connection_id = connection.stable_id();
+    let admission = {
+        let mut active = room.clients.lock().await;
+        match active.get(&user_id) {
+            // Legacy clients do not understand the replacement close code.
+            Some(old) if !old.session_takeover || !session_takeover => {
+                Err(("already_connected", "пользователь уже подключён"))
+            }
+            None if active.len() >= ROOM_CAPACITY => {
+                Err(("room_full", "В комнате уже 10 участников"))
+            }
+            _ => {
+                let old = active.insert(
+                    user_id,
+                    ClientHandle {
+                        username: username.clone(),
+                        connection: connection.clone(),
+                        session_takeover,
+                    },
+                );
+                room.publish(&active);
+                Ok(old)
             }
         }
-    });
-    loop {
-        let data = match connection.read_datagram().await {
-            Ok(data) => data,
-            Err(error) => {
-                warn!(user = %username, %error, "voice datagram receive failed");
-                break;
-            }
-        };
-        match VoicePacket::decode(&data) {
-            Ok(packet) if packet.sender_id == user_id => {
-                broadcast(&clients, user_id, data.to_vec()).await;
-            }
-            Ok(_) => warn!(user = %username, "discarded packet with wrong sender id"),
-            Err(error) => warn!(user = %username, %error, "discarded malformed voice packet"),
+    };
+    match admission {
+        Ok(Some(old)) => old
+            .connection
+            .close(SESSION_REPLACED.into(), b"session replaced"),
+        Ok(None) => {}
+        Err((code, message)) => return reject(&mut send, code, message).await,
+    }
+    let welcome = ServerControl::Welcome {
+        protocol: PROTOCOL_VERSION,
+        user_id,
+        username: username.clone(),
+    };
+    let admitted = timeout(Duration::from_secs(3), send_control(&mut send, &welcome)).await;
+    drop(pending_slot);
+    if matches!(admitted, Ok(Ok(()))) {
+        info!(user = %username, id = user_id, "user connected");
+        let roster = send_roster(&connection, room.roster.subscribe());
+        let relay = relay_voice(&connection, &room, user_id);
+        tokio::pin!(roster);
+        tokio::pin!(relay);
+        tokio::select! {
+            _ = &mut relay => {},
+            // Older clients may never read the roster; keep their voice relay alive.
+            _ = &mut roster => { relay.await; },
         }
     }
-
-    roster.abort();
-    clients.lock().await.remove(&user_id);
+    let mut active = room.clients.lock().await;
+    if active
+        .get(&user_id)
+        .is_some_and(|client| client.connection.stable_id() == connection_id)
+    {
+        active.remove(&user_id);
+        room.publish(&active);
+    }
     info!(user = %username, "user disconnected");
     Ok(())
+}
+
+async fn send_roster(
+    connection: &quinn::Connection,
+    mut updates: watch::Receiver<Vec<Participant>>,
+) {
+    loop {
+        let users = updates.borrow_and_update().clone();
+        let names = users.iter().map(|p| p.username.clone()).collect();
+        let result = timeout(Duration::from_secs(2), async {
+            let mut stream = connection.open_uni().await?;
+            send_control(&mut stream, &ServerControl::Participants { names, users }).await
+        })
+        .await;
+        if !matches!(result, Ok(Ok(()))) || updates.changed().await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn relay_voice(connection: &quinn::Connection, room: &Room, user_id: u32) {
+    while let Ok(data) = connection.read_datagram().await {
+        match VoicePacket::decode(&data) {
+            Ok(packet) if packet.sender_id == user_id => {
+                let active = room.clients.lock().await;
+                if !active
+                    .get(&user_id)
+                    .is_some_and(|client| client.connection.stable_id() == connection.stable_id())
+                {
+                    break;
+                }
+                // Sending a datagram is synchronous. Keep membership and forwarding ordered.
+                for (id, recipient) in active.iter().filter(|(id, _)| **id != user_id) {
+                    if let Err(error) = recipient.connection.send_datagram(data.clone()) {
+                        tracing::debug!(recipient_id = id, %error, "failed to relay voice packet");
+                    }
+                }
+            }
+            _ => tracing::debug!(user_id, "discarded invalid voice datagram"),
+        }
+    }
 }
 
 async fn send_control(send: &mut quinn::SendStream, message: &ServerControl) -> Result<()> {
@@ -449,21 +528,6 @@ async fn send_control(send: &mut quinn::SendStream, message: &ServerControl) -> 
         .context("writing control message")?;
     send.finish().context("finishing control stream")?;
     Ok(())
-}
-
-async fn broadcast(clients: &Clients, sender_id: u32, data: Vec<u8>) {
-    let recipients: Vec<(u32, String, quinn::Connection)> = clients
-        .lock()
-        .await
-        .iter()
-        .filter(|(id, _)| **id != sender_id)
-        .map(|(id, client)| (*id, client.username.clone(), client.connection.clone()))
-        .collect();
-    for (id, username, connection) in recipients {
-        if let Err(error) = connection.send_datagram(Bytes::from(data.clone())) {
-            warn!(recipient_id = id, recipient = %username, %error, "failed to relay voice packet");
-        }
-    }
 }
 
 fn read_users(path: &Path) -> Result<UserFile> {
@@ -504,8 +568,8 @@ fn verify_password(password: &str, hash: &str) -> Result<bool> {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn three_clients_relay_two_speakers_and_update_roster() -> Result<()> {
-        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+    async fn relay_replaces_session_and_shutdown_notifies_clients() -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(30), async {
             let cert = generate_simple_self_signed(vec!["voicechat".into()])?;
             let config = ServerConfig::with_single_cert(
                 vec![cert.cert.der().clone()],
@@ -534,40 +598,38 @@ mod tests {
                     },
                 ],
             };
-            let clients: Clients = Arc::new(Mutex::new(HashMap::new()));
-            let accept_endpoint = server.clone();
-            let accept = tokio::spawn(async move {
-                while let Some(incoming) = accept_endpoint.accept().await {
-                    let users = users.clone();
-                    let clients = clients.clone();
-                    tokio::spawn(async move { handle_connection(incoming, users, clients).await });
-                }
-            });
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            let accept = tokio::spawn(serve(
+                server.clone(),
+                Arc::new(users),
+                Arc::new(login::Login::new()?),
+                async {
+                    let _ = stopped.await;
+                },
+            ));
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert.cert.der().clone())?;
             let mut endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
             endpoint.set_default_client_config(quinn::ClientConfig::with_root_certificates(
                 Arc::new(roots),
             )?);
+            async fn connect(endpoint: &Endpoint, address: SocketAddr, name: &str, password: &str) -> Result<(quinn::Connection, ServerControl)> {
+                let conn = endpoint.connect(address, "voicechat")?.await?;
+                let (mut send, mut recv) = conn.open_bi().await?;
+                send.write_all(&ClientControl::Hello { protocol: PROTOCOL_VERSION, username: name.into(),
+                    password: password.into(), session_takeover: true }.to_line()?).await?;
+                send.finish()?;
+                let reply = serde_json::from_slice(&recv.read_to_end(4096).await?)?;
+                Ok((conn,reply))
+            }
+            let address = server.local_addr()?;
             let mut connections = Vec::new();
             for name in ["alice", "bob", "charlie"] {
-                let conn = endpoint.connect(server.local_addr()?, "voicechat")?.await?;
-                let (mut send, mut recv) = conn.open_bi().await?;
-                send.write_all(
-                    &ClientControl::Hello {
-                        protocol: PROTOCOL_VERSION,
-                        username: name.into(),
-                        password: "test".into(),
-                    }
-                    .to_line()?,
-                )
-                .await?;
-                send.finish()?;
-                let reply: ServerControl = serde_json::from_slice(&recv.read_to_end(4096).await?)?;
+                let (conn, reply) = connect(&endpoint, address, name, "test").await?;
                 assert!(matches!(reply, ServerControl::Welcome { .. }));
                 connections.push(conn);
             }
-            async fn wait_roster(conn: &quinn::Connection, expected: Vec<String>) -> Result<()> {
+            async fn wait_roster(conn: &quinn::Connection, expected: &[&str]) -> Result<Vec<Participant>> {
                 loop {
                     let mut stream = conn.accept_uni().await?;
                     let msg: ServerControl =
@@ -578,17 +640,13 @@ mod tests {
                             users.iter().map(|p| p.username.clone()).collect::<Vec<_>>()
                         );
                         assert!(users.iter().all(|p| p.id > 0));
-                        if names == expected {
-                            return Ok(());
+                        if names.iter().map(String::as_str).eq(expected.iter().copied()) {
+                            return Ok(users);
                         }
                     }
                 }
             }
-            wait_roster(
-                &connections[0],
-                vec!["alice".into(), "bob".into(), "charlie".into()],
-            )
-            .await?;
+            let initial = wait_roster(&connections[0], &["alice", "bob", "charlie"]).await?;
             for (index, conn) in connections[..2].iter().enumerate() {
                 conn.send_datagram(
                     VoicePacket {
@@ -611,11 +669,28 @@ mod tests {
             }
             heard.sort();
             assert_eq!(heard, vec![1, 2]);
-            connections[1].close(0u32.into(), b"test");
-            wait_roster(&connections[0], vec!["alice".into(), "charlie".into()]).await?;
-            endpoint.close(0u32.into(), b"test complete");
-            server.close(0u32.into(), b"test complete");
-            accept.abort();
+            let (replacement, reply) = connect(&endpoint, address, "bob", "test").await?;
+            assert!(matches!(reply, ServerControl::Welcome { user_id: 2, .. }));
+            let old_close = timeout(Duration::from_secs(1), connections[1].closed()).await?;
+            assert!(matches!(old_close, quinn::ConnectionError::ApplicationClosed(close) if close.error_code.into_inner() == u64::from(SESSION_REPLACED)));
+            let updated = wait_roster(&connections[0], &["alice", "bob", "charlie"]).await?;
+            assert_ne!(initial[1].session_id, updated[1].session_id);
+            replacement.send_datagram(VoicePacket { sender_id: 2, sequence: 0, timestamp: 0, flags: 3, payload: vec![4] }.encode()?.into())?;
+            let frame = VoicePacket::decode(&connections[2].read_datagram().await?)?;
+            assert_eq!(frame.sender_id, 2);
+            assert_eq!(frame.sequence, 0);
+            replacement.close(0u32.into(), b"test");
+            wait_roster(&connections[0], &["alice", "charlie"]).await?;
+            for name in ["unknown", "alice", "alice", "unknown"] {
+                let (_, reply) = connect(&endpoint, address, name, "wrong").await?;
+                assert!(matches!(reply, ServerControl::Error { code, .. } if code == "unauthorized"));
+            }
+            let (_, reply) = connect(&endpoint, address, "alice", "test").await?;
+            assert!(matches!(reply, ServerControl::Error { code, .. } if code == "login_throttled"));
+            let _ = stop.send(());
+            let stopped = timeout(Duration::from_secs(1), connections[0].closed()).await?;
+            assert!(matches!(stopped, quinn::ConnectionError::ApplicationClosed(close) if close.reason.as_ref() == b"server stopped"));
+            accept.await?;
             Ok::<(), anyhow::Error>(())
         })
         .await?

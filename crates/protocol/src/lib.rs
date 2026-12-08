@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u16 = 2;
+pub const SESSION_REPLACED: u32 = 1;
 pub const VOICE_MAGIC: [u8; 2] = *b"VC";
 pub const VOICE_HEADER_LEN: usize = 2 + 1 + 4 + 8 + 8 + 1 + 2;
 
@@ -19,6 +20,8 @@ pub enum ClientControl {
         protocol: u16,
         username: String,
         password: String,
+        #[serde(default)]
+        session_takeover: bool,
     },
     Ping,
 }

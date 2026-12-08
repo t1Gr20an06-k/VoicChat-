@@ -8,7 +8,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
     }
     $dist = Join-Path $root 'target\dist'
-    $bundle = Join-Path $dist 'VoicChat-0.3.2-windows-x64'
+    $bundle = Join-Path $dist 'VoicChat-0.3.3-windows-x64'
     New-Item -ItemType Directory -Force -Path $bundle | Out-Null
     foreach ($name in @('voicechat-client.exe', 'voicechat-server.exe')) {
         Copy-Item -LiteralPath (Join-Path $root "target\release\$name") -Destination $bundle -Force
@@ -35,14 +35,14 @@ try {
     [IO.File]::WriteAllLines((Join-Path $bundle 'THIRD-PARTY-NOTICES.txt'), $notices, [Text.UTF8Encoding]::new($false))
     # Some registry license files use the Unix epoch, which ZIP cannot represent.
     # Normalize only packaged copies, leaving the source cache untouched.
-    $releaseTime = [DateTime]::new(2026, 11, 30, 0, 0, 0, [DateTimeKind]::Utc)
+    $releaseTime = [DateTime]::new(2026, 12, 8, 0, 0, 0, [DateTimeKind]::Utc)
     Get-ChildItem -LiteralPath $bundle -Recurse -File | ForEach-Object { $_.LastWriteTimeUtc = $releaseTime }
-    $archive = Join-Path $dist 'VoicChat-0.3.2-windows-x64.zip'
+    $archive = Join-Path $dist 'VoicChat-0.3.3-windows-x64.zip'
     Compress-Archive -LiteralPath $bundle -DestinationPath $archive -Force
     if (-not (Test-Path -LiteralPath $InnoCompiler)) { throw 'Install Inno Setup, then pass its ISCC.exe using -InnoCompiler.' }
     & $InnoCompiler /Q (Join-Path $root 'packaging\voicechat.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Installer compilation failed' }
-    $assets = @($archive, (Join-Path $dist 'VoicChat-Setup-0.3.2-windows-x64.exe'))
+    $assets = @($archive, (Join-Path $dist 'VoicChat-Setup-0.3.3-windows-x64.exe'))
     $checksums = foreach ($asset in $assets) {
         $hash = Get-FileHash -LiteralPath $asset -Algorithm SHA256
         "$($hash.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($asset))"

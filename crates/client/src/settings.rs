@@ -1,4 +1,4 @@
-use crate::Args;
+use crate::{Args, PttKey};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -12,6 +12,8 @@ struct Settings {
     output_device: Option<String>,
     mute: bool,
     push_to_talk: bool,
+    #[serde(default)]
+    ptt_key: PttKey,
     #[serde(default)]
     noise_reduction: bool,
 }
@@ -37,6 +39,7 @@ pub fn load(args: &mut Args) {
     args.output_device = s.output_device;
     args.mute = s.mute;
     args.push_to_talk = s.push_to_talk;
+    args.ptt_key = s.ptt_key;
     args.noise_reduction = s.noise_reduction;
 }
 pub fn save(args: &Args) -> Result<()> {
@@ -54,6 +57,7 @@ fn serialize(args: &Args) -> Result<Vec<u8>> {
         output_device: args.output_device.clone(),
         mute: args.mute,
         push_to_talk: args.push_to_talk,
+        ptt_key: args.ptt_key,
         noise_reduction: args.noise_reduction,
     })?)
 }

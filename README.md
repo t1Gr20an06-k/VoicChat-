@@ -33,7 +33,7 @@ cargo build --workspace
   --ca-cert server-data/server-cert.der
 ```
 
-Для проверки сетевого слоя без микрофона и динамиков добавьте `--no-audio`. Для push-to-talk используется пробел:
+Для проверки сетевого слоя без микрофона и динамиков добавьте `--no-audio`. Для push-to-talk используется F8 по умолчанию начиная с 0.3.3. В окне клиента клавишу можно выбрать в списке «Клавиша PTT».
 
 ```powershell
 .\target\debug\voicechat-client.exe ... --push-to-talk

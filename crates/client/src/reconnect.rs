@@ -14,18 +14,28 @@ impl std::fmt::Display for Retryable {
     }
 }
 impl std::error::Error for Retryable {}
-pub fn is_retryable(error: &anyhow::Error) -> bool {
+
+fn was_replaced(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause.is::<Retryable>()
-            || matches!(
-                cause.downcast_ref::<quinn::ConnectionError>(),
-                Some(
-                    quinn::ConnectionError::TimedOut
-                        | quinn::ConnectionError::Reset
-                        | quinn::ConnectionError::ApplicationClosed(_)
-                )
-            )
+        matches!(cause.downcast_ref::<quinn::ConnectionError>(),
+            Some(quinn::ConnectionError::ApplicationClosed(close))
+            if close.error_code.into_inner() == u64::from(voicechat_protocol::SESSION_REPLACED))
     })
+}
+
+pub fn is_retryable(error: &anyhow::Error) -> bool {
+    !was_replaced(error)
+        && error.chain().any(|cause| {
+            cause.is::<Retryable>()
+                || matches!(
+                    cause.downcast_ref::<quinn::ConnectionError>(),
+                    Some(
+                        quinn::ConnectionError::TimedOut
+                            | quinn::ConnectionError::Reset
+                            | quinn::ConnectionError::ApplicationClosed(_)
+                    )
+                )
+        })
 }
 pub async fn drive<F, Fut>(session: Arc<Session>, mut attempt: F) -> Result<()>
 where
@@ -46,6 +56,9 @@ where
         let was_connected = session.connected.swap(false, Ordering::Relaxed);
         match result {
             Ok(()) => return Ok(()),
+            Err(error) if was_replaced(&error) => {
+                anyhow::bail!("Эта учётная запись открыта в другом окне или на другом ПК");
+            }
             Err(error) if is_retryable(&error) => {
                 if was_connected {
                     delay = 1;
@@ -54,7 +67,7 @@ where
                 {
                     let mut view = session.view.lock().unwrap();
                     view.participants.clear();
-                    view.roster_received = false;
+                    view.roster_revision = 0;
                     view.rtt_ms = 0;
                 }
                 for seconds in (1..=delay).rev() {

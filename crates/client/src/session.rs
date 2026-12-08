@@ -1,5 +1,5 @@
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicI32, Ordering},
     Mutex,
 };
 
@@ -10,6 +10,7 @@ pub struct Session {
     pub ever_connected: AtomicBool,
     pub mute: AtomicBool,
     pub ptt: AtomicBool,
+    pub ptt_key: AtomicI32,
     pub noise_reduction: AtomicBool,
     pub view: Mutex<View>,
 }
@@ -18,7 +19,7 @@ pub struct Session {
 pub struct View {
     pub status: String,
     pub participants: Vec<voicechat_protocol::Participant>,
-    pub roster_received: bool,
+    pub roster_revision: u64,
     pub volumes: std::collections::HashMap<u32, f32>,
     pub rtt_ms: u128,
 }

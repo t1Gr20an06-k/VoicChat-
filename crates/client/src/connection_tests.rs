@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
+static NEXT_TEST_DIRECTORY: AtomicUsize = AtomicUsize::new(0);
+
 async fn exercise(error_reply: bool, wrong_certificate: bool) -> Result<()> {
     let cert = rcgen::generate_simple_self_signed(vec!["voicechat".into()])?;
     let config = quinn::ServerConfig::with_single_cert(
@@ -9,13 +11,14 @@ async fn exercise(error_reply: bool, wrong_certificate: bool) -> Result<()> {
     )?;
     let endpoint = Endpoint::server(config, "127.0.0.1:0".parse()?)?;
     let folder = std::env::temp_dir().join(format!(
-        "voicechat-reconnect-{}-{}",
+        "voicechat-reconnect-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos()
+            .as_nanos(),
+        NEXT_TEST_DIRECTORY.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::create_dir_all(&folder)?;
+    fs::create_dir(&folder)?;
     let cert_path = folder.join("cert.der");
     let trusted = if wrong_certificate {
         rcgen::generate_simple_self_signed(vec!["voicechat".into()])?

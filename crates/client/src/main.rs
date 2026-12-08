@@ -1,13 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 use std::sync::atomic::Ordering;
-use std::{
-    collections::VecDeque,
-    fs,
-    net::SocketAddr,
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{fs, net::SocketAddr, path::PathBuf, sync::Arc, time::Instant};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -16,7 +9,8 @@ use rustls::pki_types::CertificateDer;
 use tokio::time::{interval, Duration};
 use tracing::{debug, info, warn};
 use voicechat_audio::{
-    default_host, AudioCapture, AudioPlayback, NoiseReduction, VoiceCodec, FRAME_DURATION_MS,
+    default_host, AudioCapture, AudioPlayback, AudioStats, CaptureQueue, NoiseReduction,
+    PlaybackWriter, VoiceCodec, FRAME_DURATION_MS,
 };
 use voicechat_protocol::{ClientControl, ServerControl, VoicePacket, PROTOCOL_VERSION};
 
@@ -29,6 +23,53 @@ mod reconnect;
 mod session;
 mod settings;
 use session::Session;
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+enum PttKey {
+    Space,
+    F6,
+    F7,
+    #[default]
+    F8,
+    F9,
+    F10,
+    F12,
+}
+
+impl PttKey {
+    const CHOICES: [(Self, &'static str); 7] = [
+        (Self::F8, "F8"),
+        (Self::F6, "F6"),
+        (Self::F7, "F7"),
+        (Self::F9, "F9"),
+        (Self::F10, "F10"),
+        (Self::F12, "F12"),
+        (Self::Space, "Пробел"),
+    ];
+
+    fn vk(self) -> i32 {
+        match self {
+            Self::Space => 0x20,
+            Self::F6 => 0x75,
+            Self::F7 => 0x76,
+            Self::F8 => 0x77,
+            Self::F9 => 0x78,
+            Self::F10 => 0x79,
+            Self::F12 => 0x7b,
+        }
+    }
+}
 
 struct AbortTask(tokio::task::AbortHandle);
 impl Drop for AbortTask {
@@ -69,9 +110,11 @@ struct Args {
     #[arg(
         long,
         default_value_t = false,
-        help = "Говорить только при удержании пробела"
+        help = "Говорить только при удержании клавиши PTT"
     )]
     push_to_talk: bool,
+    #[arg(long, value_enum, default_value_t = PttKey::F8, help = "Клавиша для режима PTT")]
+    ptt_key: PttKey,
     #[arg(
         long,
         default_value_t = false,
@@ -91,10 +134,10 @@ struct Args {
 }
 
 struct AudioRuntime {
-    _capture: AudioCapture,
-    _playback: AudioPlayback,
-    captured: Arc<Mutex<VecDeque<Vec<i16>>>>,
-    playback: Arc<Mutex<VecDeque<i16>>>,
+    streams: (AudioCapture, AudioPlayback),
+    captured: CaptureQueue,
+    playback: PlaybackWriter,
+    stats: Arc<AudioStats>,
 }
 
 fn main() -> Result<()> {
@@ -122,6 +165,7 @@ fn main() -> Result<()> {
     let session = Arc::new(Session::default());
     session.mute.store(args.mute, Ordering::Relaxed);
     session.ptt.store(args.push_to_talk, Ordering::Relaxed);
+    session.ptt_key.store(args.ptt_key.vk(), Ordering::Relaxed);
     session
         .noise_reduction
         .store(args.noise_reduction, Ordering::Relaxed);
@@ -148,7 +192,7 @@ pub(crate) async fn local_audio_test(
     output: Option<String>,
     session: Arc<Session>,
 ) -> Result<()> {
-    let audio = start_audio(input.as_deref(), output.as_deref())?;
+    let mut audio = start_audio(input.as_deref(), output.as_deref())?;
     let mut codec = VoiceCodec::new()?;
     let mut noise = NoiseReduction::default();
     session.status(
@@ -162,12 +206,12 @@ pub(crate) async fn local_audio_test(
             _ = session.cancelled() => break,
             _ = tokio::signal::ctrl_c() => break,
             _ = tick.tick() => {
-                let frame = audio.captured.lock().unwrap().pop_front();
+                let frame = audio.captured.pop().ok();
                 if let Some(mut frame) = frame {
                     noise.process(&mut frame, session.noise_reduction.load(Ordering::Relaxed));
                     let encoded = codec.encode(&frame)?;
                     let decoded = codec.decode(&encoded)?;
-                    mixer::enqueue(&mut audio.playback.lock().unwrap(), decoded);
+                    audio.playback.push(&decoded);
                 }
             }
         }
@@ -210,6 +254,7 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
         protocol: PROTOCOL_VERSION,
         username: args.username.clone().context("укажите --username")?,
         password: args.password.clone().context("укажите --password")?,
+        session_takeover: true,
     };
     send.write_all(&hello.to_line()?)
         .await
@@ -236,6 +281,9 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
             user_id
         }
         ServerControl::Error { code, message } => {
+            if code == "server_busy" {
+                return Err(reconnect::Retryable("Сервер занят проверкой подключений").into());
+            }
             if code == "already_connected" && session.ever_connected.load(Ordering::Relaxed) {
                 return Err(reconnect::Retryable("Предыдущее соединение ещё закрывается").into());
             }
@@ -274,18 +322,30 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
             if let Ok(ServerControl::Participants { users, .. }) = serde_json::from_slice(&data) {
                 let mut view = roster_session.view.lock().unwrap();
                 view.participants = users;
-                view.roster_received = true;
+                view.roster_revision += 1;
             }
         }
     });
     let _roster_guard = AbortTask(roster_task.abort_handle());
 
     println!("Голосовой сетевой слой активен. Для выхода нажмите Ctrl+C.");
-    let playback_queue = audio.as_ref().map(|audio| audio.playback.clone());
+    let (_audio_streams, capture_queue, mut playback_queue, stats) = match audio {
+        Some(audio) => (
+            Some(audio.streams),
+            Some(audio.captured),
+            Some(audio.playback),
+            Some(audio.stats),
+        ),
+        None => (None, None, None, None),
+    };
     let receive_connection = connection.clone();
     let receive_session = session.clone();
     let receive_task = tokio::spawn(async move {
         let mut mixer = mixer::Mixer::default();
+        let mut roster_revision = 0;
+        let mut report = interval(Duration::from_secs(5));
+        report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        report.tick().await;
         let mut tick = interval(Duration::from_millis(FRAME_DURATION_MS as u64));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -293,15 +353,20 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
                 _ = receive_session.cancelled() => return Ok::<(), quinn::ConnectionError>(()),
                 _ = tick.tick(), if playback_queue.is_some() => {
                     let view = receive_session.view.lock().unwrap();
-                    if view.roster_received {
+                    if roster_revision != view.roster_revision {
                         mixer.synchronize(&view.participants);
+                        roster_revision = view.roster_revision;
                     }
                     let frame = mixer.render(Instant::now(), &view.volumes);
                     drop(view);
-                    if let Some(queue) = &playback_queue {
-                        mixer::enqueue(&mut queue.lock().unwrap(), frame);
+                    if let Some(queue) = &mut playback_queue {
+                        queue.push(&frame);
                     }
                 }
+                _ = report.tick(), if playback_queue.is_some() => {
+                    mixer.log_depths();
+                    if let Some(stats) = &stats { stats.report(); }
+                },
                 received = receive_connection.read_datagram() => match received {
                     Ok(data) => match VoicePacket::decode(&data) {
                         Ok(packet) => {
@@ -321,8 +386,7 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
     });
     let _receive_guard = AbortTask(receive_task.abort_handle());
 
-    let send_task = audio.as_ref().map(|audio| {
-        let capture_queue = audio.captured.clone();
+    let send_task = capture_queue.map(|mut capture_queue| {
         let send_connection = connection.clone();
         let session = session.clone();
         tokio::spawn(async move {
@@ -345,20 +409,21 @@ async fn run_inner(args: &Args, session: Arc<Session>) -> Result<()> {
                     break;
                 }
                 let speaking = !session.mute.load(Ordering::Relaxed)
-                    && (!session.ptt.load(Ordering::Relaxed) || ptt_pressed());
+                    && (!session.ptt.load(Ordering::Relaxed)
+                        || ptt_pressed(session.ptt_key.load(Ordering::Relaxed)));
                 if !speaking {
                     noise.reset();
                 }
-                let frame = capture_queue.lock().ok().and_then(|mut queue| {
-                    if !speaking {
-                        talk_start = true;
-                        queue.clear();
-                        None
-                    } else {
-                        queue.pop_front()
+                if !speaking {
+                    talk_start = true;
+                    for _ in 0..capture_queue.slots() {
+                        let _ = capture_queue.pop();
                     }
-                });
-                let Some(mut frame) = frame else { continue };
+                    continue;
+                }
+                let Ok(mut frame) = capture_queue.pop() else {
+                    continue;
+                };
                 noise.process(&mut frame, session.noise_reduction.load(Ordering::Relaxed));
                 let payload = match codec.encode(&frame) {
                     Ok(payload) => payload,
@@ -415,27 +480,26 @@ fn start_audio(input_name: Option<&str>, output_name: Option<&str>) -> Result<Au
     let input = voicechat_audio::input_device(&host, input_name).context("микрофон не найден")?;
     let output = voicechat_audio::output_device(&host, output_name)
         .context("устройство вывода не найдено")?;
-    let captured = Arc::new(Mutex::new(VecDeque::new()));
-    let playback = Arc::new(Mutex::new(VecDeque::new()));
-    let capture_stream =
-        AudioCapture::start(&input, captured.clone()).context("запуск микрофона")?;
-    let playback_stream =
-        AudioPlayback::start(&output, playback.clone()).context("запуск вывода")?;
+    let stats = Arc::new(AudioStats::default());
+    let (capture_stream, captured) =
+        AudioCapture::start(&input, stats.clone()).context("запуск микрофона")?;
+    let (playback_stream, playback) =
+        AudioPlayback::start(&output, stats.clone()).context("запуск вывода")?;
     Ok(AudioRuntime {
-        _capture: capture_stream,
-        _playback: playback_stream,
+        streams: (capture_stream, playback_stream),
         captured,
         playback,
+        stats,
     })
 }
 
 #[cfg(windows)]
-fn ptt_pressed() -> bool {
+fn ptt_pressed(key: i32) -> bool {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-    unsafe { GetAsyncKeyState(0x20) < 0 }
+    unsafe { GetAsyncKeyState(key) < 0 }
 }
 
 #[cfg(not(windows))]
-fn ptt_pressed() -> bool {
+fn ptt_pressed(_key: i32) -> bool {
     true
 }

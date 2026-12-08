@@ -1,6 +1,6 @@
 use anyhow::Result;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     time::{Duration, Instant},
 };
 use voicechat_audio::{VoiceDecoder, FRAME_SAMPLES};
@@ -9,7 +9,34 @@ use voicechat_protocol::VoicePacket;
 const PREFILL: Duration = Duration::from_millis(60);
 const MAX_PACKETS: usize = 25;
 const MAX_STREAMS: usize = 10;
-pub const MAX_OUTPUT_SAMPLES: usize = FRAME_SAMPLES * 5;
+const HIGH_WATER: usize = 5;
+const URGENT_WATER: usize = 9;
+const QUIET_LEVEL: u64 = 256;
+const FADE: usize = 120;
+
+#[derive(Default)]
+struct DepthControl {
+    high_since: Option<Instant>,
+}
+
+impl DepthControl {
+    fn should_skip(&mut self, depth: usize, now: Instant, quiet: bool) -> bool {
+        if depth <= HIGH_WATER {
+            self.high_since = None;
+            return false;
+        }
+        let elevated = now.duration_since(*self.high_since.get_or_insert(now));
+        if depth >= URGENT_WATER
+            || elevated >= Duration::from_secs(5)
+            || (quiet && elevated >= Duration::from_secs(2))
+        {
+            self.high_since = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+}
 
 struct Stream {
     codec: VoiceDecoder,
@@ -20,6 +47,13 @@ struct Stream {
     started: Instant,
     last_received: Instant,
     losses: usize,
+    correction: DepthControl,
+    last_hold: Instant,
+    last_sample: i16,
+    plc: u64,
+    late: u64,
+    skipped: u64,
+    held: u64,
 }
 
 impl Stream {
@@ -32,10 +66,18 @@ impl Stream {
             started: now,
             last_received: now,
             losses: 0,
+            correction: DepthControl::default(),
+            last_hold: now,
+            last_sample: 0,
+            plc: 0,
+            late: 0,
+            skipped: 0,
+            held: 0,
         })
     }
     fn push(&mut self, packet: VoicePacket, now: Instant) {
         if packet.sequence < self.floor {
+            self.late += 1;
             return;
         }
         let paused = now.duration_since(self.last_received) >= Duration::from_millis(200);
@@ -46,6 +88,7 @@ impl Stream {
             self.next = None;
             self.started = now;
             self.losses = 0;
+            self.correction = DepthControl::default();
         } else if paused
             || self
                 .next
@@ -55,8 +98,10 @@ impl Stream {
             self.next = None;
             self.started = now;
             self.losses = 0;
+            self.correction = DepthControl::default();
         }
         if self.next.is_some_and(|n| packet.sequence < n) {
+            self.late += 1;
             return;
         }
         if self.next.is_none() && self.packets.is_empty() {
@@ -78,21 +123,55 @@ impl Stream {
             self.next = self.packets.keys().next().copied();
         }
         let sequence = self.next?;
+        // A slightly slower clock occasionally empties the queue before the next
+        // packet arrives. Conceal one frame while keeping its sequence playable.
+        if self.packets.is_empty()
+            && self.losses == 0
+            && now.duration_since(self.last_hold) >= Duration::from_secs(2)
+        {
+            self.last_hold = now;
+            self.losses += 1;
+            self.held += 1;
+            return self.conceal();
+        }
+        let depth = self.packets.len();
+        let mut frame = self.decode_next(sequence)?;
+        let quiet = frame
+            .iter()
+            .map(|sample| u64::from(sample.unsigned_abs()))
+            .sum::<u64>()
+            <= QUIET_LEVEL * frame.len() as u64;
+        let skip = self.correction.should_skip(depth, now, quiet);
+        if skip && self.packets.contains_key(&sequence.saturating_add(1)) {
+            frame = self.decode_next(sequence.saturating_add(1))?;
+            self.skipped += 1;
+            for (index, sample) in frame.iter_mut().take(FADE).enumerate() {
+                *sample = ((i32::from(self.last_sample) * (FADE - index) as i32
+                    + i32::from(*sample) * index as i32)
+                    / FADE as i32) as i16;
+            }
+        }
+        self.last_sample = frame.last().copied().unwrap_or(0);
+        Some(frame)
+    }
+
+    fn decode_next(&mut self, sequence: u64) -> Option<Vec<i16>> {
         self.next = Some(sequence.saturating_add(1));
         if let Some(payload) = self.packets.remove(&sequence) {
             self.floor = sequence.saturating_add(1);
             self.losses = 0;
-            return self
-                .codec
-                .decode(&payload)
-                .or_else(|_| self.codec.decode_loss())
-                .ok();
+            return self.codec.decode(&payload).ok().or_else(|| self.conceal());
         }
         self.losses += 1;
         if self.losses > 3 && self.packets.is_empty() {
             self.next = None;
             return None;
         }
+        self.conceal()
+    }
+
+    fn conceal(&mut self) -> Option<Vec<i16>> {
+        self.plc += 1;
         self.codec.decode_loss().ok()
     }
 }
@@ -120,7 +199,7 @@ impl Mixer {
     }
     pub fn synchronize(&mut self, people: &[voicechat_protocol::Participant]) {
         self.streams
-            .retain(|id, _| people.iter().any(|p| p.id == *id));
+            .retain(|id, _| !self.sessions.contains_key(id) || people.iter().any(|p| p.id == *id));
         self.sessions
             .retain(|id, _| people.iter().any(|p| p.id == *id));
         for person in people {
@@ -130,6 +209,25 @@ impl Mixer {
                 }
             }
         }
+    }
+
+    pub fn log_depths(&self) {
+        let mut streams: Vec<_> = self
+            .streams
+            .iter()
+            .map(|(id, stream)| {
+                (
+                    *id,
+                    stream.packets.len(),
+                    stream.plc,
+                    stream.late,
+                    stream.skipped,
+                    stream.held,
+                )
+            })
+            .collect();
+        streams.sort_unstable_by_key(|stream| stream.0);
+        tracing::info!(streams = ?streams, columns = "sender,queue_frames,plc,late,skipped,held", "jitter buffer depths");
     }
     pub fn render(&mut self, now: Instant, volumes: &HashMap<u32, f32>) -> Vec<i16> {
         let mut sum = vec![0.0f32; FRAME_SAMPLES];
@@ -155,16 +253,42 @@ fn finish_mix(sum: &[f32]) -> Vec<i16> {
         .map(|s| (s * gain).round().clamp(-32768.0, 32767.0) as i16)
         .collect()
 }
-pub fn enqueue(queue: &mut VecDeque<i16>, frame: Vec<i16>) {
-    let excess = (queue.len() + frame.len()).saturating_sub(MAX_OUTPUT_SAMPLES);
-    queue.drain(..excess.min(queue.len()));
-    queue.extend(frame);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use voicechat_audio::VoiceCodec;
+
+    #[test]
+    fn fast_sender_stays_near_target_through_an_hour_of_clock_drift() {
+        let mut control = DepthControl::default();
+        let start = Instant::now();
+        let mut depth = 3;
+        let mut skips = 0;
+        // A 200 ppm fast sender delivers one additional packet every 5000 ticks.
+        for frame in 0..180_000 {
+            if frame % 5000 == 0 {
+                depth += 1;
+            }
+            if control.should_skip(depth, start + Duration::from_millis(frame * 20), false) {
+                skips += 1;
+                depth -= 1;
+            }
+            assert!(depth <= HIGH_WATER + 1);
+        }
+        assert!(skips > 30);
+    }
+
+    #[test]
+    fn brief_jitter_does_not_skip_and_quiet_excess_is_corrected_earlier() {
+        let mut control = DepthControl::default();
+        let start = Instant::now();
+        assert!(!control.should_skip(6, start, true));
+        assert!(!control.should_skip(6, start + Duration::from_millis(800), true));
+        assert!(!control.should_skip(4, start + Duration::from_secs(1), true));
+        let later = start + Duration::from_secs(10);
+        assert!(!control.should_skip(6, later, true));
+        assert!(control.should_skip(6, later + Duration::from_secs(2), true));
+    }
     fn packet(sequence: u64) -> VoicePacket {
         VoicePacket {
             sender_id: 1,
@@ -229,23 +353,26 @@ mod tests {
             .streams
             .values()
             .all(|s| s.packets.len() <= MAX_PACKETS));
-        let mut queue = VecDeque::new();
-        for _ in 0..100 {
-            enqueue(&mut queue, mixer.render(now + PREFILL, &HashMap::new()));
-        }
-        assert_eq!(queue.len(), MAX_OUTPUT_SAMPLES);
-        mixer.synchronize(&[voicechat_protocol::Participant {
+        let alice = voicechat_protocol::Participant {
             id: 1,
-            username: "test".into(),
+            username: "Alice".into(),
             session_id: 1,
-        }]);
-        assert_eq!(mixer.streams.len(), 1);
+        };
+        mixer.synchronize(std::slice::from_ref(&alice));
+        assert_eq!(
+            mixer.streams.len(),
+            MAX_STREAMS,
+            "first snapshot must retain unknown speakers"
+        );
         mixer.synchronize(&[voicechat_protocol::Participant {
-            id: 1,
-            username: "test".into(),
             session_id: 2,
+            ..alice
         }]);
-        assert!(mixer.streams.is_empty());
+        assert!(
+            !mixer.streams.contains_key(&1),
+            "a replacement invalidates the old stream"
+        );
+        assert_eq!(mixer.streams.len(), MAX_STREAMS - 1);
     }
     #[test]
     fn opus_speakers_mix_in_one_frame_and_volume_mutes_one() {

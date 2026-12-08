@@ -1,16 +1,20 @@
 mod noise;
+mod queue;
 mod resample;
 pub use noise::NoiseReduction;
+pub use queue::{AudioStats, CaptureQueue, PlaybackWriter};
+use queue::{CaptureFrame, PlaybackReader};
 use resample::Resampler;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{atomic::Ordering::Relaxed, Arc},
 };
 
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     Device, Host, Sample, SampleFormat, Stream, StreamConfig,
 };
+use rtrb::{Producer, RingBuffer};
 use thiserror::Error;
 
 use opus_rs::{Application, OpusDecoder, OpusEncoder};
@@ -44,9 +48,12 @@ pub struct VoiceDecoder {
 
 impl VoiceCodec {
     pub fn new() -> Result<Self, AudioError> {
+        let mut encoder = OpusEncoder::new(SAMPLE_RATE as i32, CHANNELS, Application::Voip)
+            .map_err(|error| AudioError::Opus(error.to_string()))?;
+        encoder.bitrate_bps = 32_000;
+        encoder.complexity = 6;
         Ok(Self {
-            encoder: OpusEncoder::new(SAMPLE_RATE as i32, CHANNELS, Application::Voip)
-                .map_err(|error| AudioError::Opus(error.to_string()))?,
+            encoder,
             decoder: VoiceDecoder::new()?,
         })
     }
@@ -151,8 +158,9 @@ pub struct AudioCapture {
 impl AudioCapture {
     pub fn start(
         device: &Device,
-        frames: Arc<Mutex<VecDeque<Vec<i16>>>>,
-    ) -> Result<Self, AudioError> {
+        stats: Arc<AudioStats>,
+    ) -> Result<(Self, CaptureQueue), AudioError> {
+        let (frames, consumer) = RingBuffer::new(5);
         let supported = device
             .default_input_config()
             .map_err(|error| AudioError::Backend(error.to_string()))?;
@@ -160,15 +168,21 @@ impl AudioCapture {
         let channels = config.channels as usize;
         let err_fn = |error| tracing::error!(%error, "audio input error");
         let stream = match supported.sample_format() {
-            SampleFormat::I16 => build_input::<i16>(device, &config, channels, frames, err_fn)?,
-            SampleFormat::U16 => build_input::<u16>(device, &config, channels, frames, err_fn)?,
-            SampleFormat::F32 => build_input::<f32>(device, &config, channels, frames, err_fn)?,
+            SampleFormat::I16 => {
+                build_input::<i16>(device, &config, channels, frames, stats, err_fn)?
+            }
+            SampleFormat::U16 => {
+                build_input::<u16>(device, &config, channels, frames, stats, err_fn)?
+            }
+            SampleFormat::F32 => {
+                build_input::<f32>(device, &config, channels, frames, stats, err_fn)?
+            }
             _ => return Err(AudioError::UnsupportedSampleFormat),
         };
         stream
             .play()
             .map_err(|error| AudioError::Backend(error.to_string()))?;
-        Ok(Self { _stream: stream })
+        Ok((Self { _stream: stream }, consumer))
     }
 }
 
@@ -177,7 +191,11 @@ pub struct AudioPlayback {
 }
 
 impl AudioPlayback {
-    pub fn start(device: &Device, samples: Arc<Mutex<VecDeque<i16>>>) -> Result<Self, AudioError> {
+    pub fn start(
+        device: &Device,
+        stats: Arc<AudioStats>,
+    ) -> Result<(Self, PlaybackWriter), AudioError> {
+        let (writer, samples) = PlaybackReader::new(stats);
         let supported = device
             .default_output_config()
             .map_err(|error| AudioError::Backend(error.to_string()))?;
@@ -193,7 +211,7 @@ impl AudioPlayback {
         stream
             .play()
             .map_err(|error| AudioError::Backend(error.to_string()))?;
-        Ok(Self { _stream: stream })
+        Ok((Self { _stream: stream }, writer))
     }
 }
 
@@ -201,7 +219,8 @@ fn build_input<T>(
     device: &Device,
     config: &StreamConfig,
     channels: usize,
-    frames: Arc<Mutex<VecDeque<Vec<i16>>>>,
+    mut frames: Producer<CaptureFrame>,
+    stats: Arc<AudioStats>,
     err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<Stream, AudioError>
 where
@@ -209,7 +228,8 @@ where
     i16: cpal::FromSample<T>,
 {
     let mut converter = Resampler::new(config.sample_rate.0, SAMPLE_RATE)?;
-    let mut pending = Vec::with_capacity(FRAME_SAMPLES);
+    let mut pending = [0; FRAME_SAMPLES];
+    let mut used = 0;
     let stream = device
         .build_input_stream(
             config,
@@ -223,15 +243,14 @@ where
                     converter.push(
                         mixed.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
                         |sample| {
-                            pending.push(sample);
-                            if pending.len() == FRAME_SAMPLES {
-                                if let Ok(mut queue) = frames.lock() {
-                                    if queue.len() >= 5 {
-                                        queue.pop_front();
-                                    }
-                                    queue.push_back(std::mem::take(&mut pending));
+                            pending[used] = sample;
+                            used += 1;
+                            if used == FRAME_SAMPLES {
+                                if frames.push(pending).is_err() {
+                                    stats.capture_drops.fetch_add(1, Relaxed);
                                 }
-                                pending = Vec::with_capacity(FRAME_SAMPLES);
+                                stats.capture_frames.store(5 - frames.slots(), Relaxed);
+                                used = 0;
                             }
                         },
                     );
@@ -248,7 +267,7 @@ fn build_output<T>(
     device: &Device,
     config: &StreamConfig,
     channels: usize,
-    samples: Arc<Mutex<VecDeque<i16>>>,
+    mut samples: PlaybackReader,
     err_fn: impl FnMut(cpal::StreamError) + Send + 'static,
 ) -> Result<Stream, AudioError>
 where
@@ -260,22 +279,12 @@ where
         .build_output_stream(
             config,
             move |data: &mut [T], _| {
-                if let Ok(mut queue) = samples.lock() {
-                    for frame in data.chunks_mut(channels.max(1)) {
-                        while ready.is_empty() {
-                            converter.push(queue.pop_front().unwrap_or(0), |s| ready.push_back(s));
-                        }
-                        let sample = ready.pop_front().unwrap().to_sample::<T>();
-                        for channel in frame {
-                            *channel = sample;
-                        }
+                samples.begin_callback();
+                for frame in data.chunks_mut(channels.max(1)) {
+                    while ready.is_empty() {
+                        converter.push(samples.next(), |sample| ready.push_back(sample));
                     }
-                } else {
-                    for frame in data.chunks_mut(channels.max(1)) {
-                        for channel in frame {
-                            *channel = 0i16.to_sample::<T>();
-                        }
-                    }
+                    frame.fill(ready.pop_front().unwrap().to_sample::<T>());
                 }
             },
             err_fn,
@@ -303,5 +312,25 @@ mod tests {
         assert!(encoded.len() <= MAX_OPUS_PACKET);
         let decoded = codec.decode(&encoded).unwrap();
         assert_eq!(decoded.len(), FRAME_SAMPLES);
+    }
+
+    #[test]
+    fn opus_conceals_loss_after_decoding_voice_like_audio() {
+        let mut codec = VoiceCodec::new().unwrap();
+        for frame in 0..10 {
+            let pcm: [i16; FRAME_SAMPLES] = std::array::from_fn(|sample| {
+                let phase = (frame * FRAME_SAMPLES + sample) as f32 * std::f32::consts::TAU * 220.0
+                    / SAMPLE_RATE as f32;
+                (7000.0 * phase.sin() + 2000.0 * (2.0 * phase).sin()) as i16
+            });
+            let encoded = codec.encode(&pcm).unwrap();
+            assert_eq!(codec.decode(&encoded).unwrap().len(), FRAME_SAMPLES);
+        }
+        let concealed = codec.decode_loss().unwrap();
+        assert_eq!(concealed.len(), FRAME_SAMPLES);
+        assert!(
+            concealed.iter().any(|sample| sample.unsigned_abs() > 100),
+            "PLC produced silence despite valid preceding audio"
+        );
     }
 }
